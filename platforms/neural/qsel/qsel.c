@@ -1177,6 +1177,43 @@ static void matmul(qsel_model *m, const scratch_t *s, int same, const float *x, 
     run(m, mm_task, &j, (n + ACC_NT - 1) / ACC_NT);
 }
 
+typedef struct {
+    mm_t m[3];
+    int per;
+} mm3_t;
+
+static void mm3_task(void *ctx, int t, int thread) {
+    mm3_t *j = ctx;
+    int i = 0;
+    if (t >= j->per) {
+        t -= j->per;
+        i = 1;
+        if (t >= j->per) {
+            t -= j->per;
+            i = 2;
+        }
+    }
+    mm_task(&j->m[i], t, thread);
+}
+
+/* Three matmuls sharing the same x and dimensions in one thread-pool round. */
+static void matmul_qkv(qsel_model *m, const scratch_t *s, const float *x, int ldx, int rows, const q4mat *wq,
+                       const q4mat *wk, const q4mat *wv, int n, int k, float *q, float *kout, float *v, int ldy) {
+#ifndef QSEL_ACCELERATE
+    pack_x(x, ldx, rows, k, s->xt);
+#endif
+    int per = (n + ACC_NT - 1) / ACC_NT;
+    mm3_t j = {
+        {
+            {x, s->xt, rows, ldx, wq, NULL, n, k, q, ldy, 0, s->panels, s->kmax},
+            {x, s->xt, rows, ldx, wk, NULL, n, k, kout, ldy, 0, s->panels, s->kmax},
+            {x, s->xt, rows, ldx, wv, NULL, n, k, v, ldy, 0, s->panels, s->kmax},
+        },
+        per,
+    };
+    run(m, mm3_task, &j, 3 * per);
+}
+
 /* ---- attention ---- */
 
 typedef struct {
@@ -1639,9 +1676,8 @@ static int forward(qsel_model *m, const qsel_inputs *in, float *scores, float *p
             for (int i = c; i < L; i++) layernorm(x + (size_t)i * D, ly->attn_norm, hb + (size_t)i * D, D, m->eps);
             ain = hc;
         }
-        matmul(m, &s, REPACK, ain, D, Lr, &ly->wq, NULL, D, D, q + (size_t)c * D, D, 0);
-        matmul(m, &s, SAME_X, ain, D, Lr, &ly->wk, NULL, D, D, k + (size_t)c * D, D, 0);
-        matmul(m, &s, SAME_X, ain, D, Lr, &ly->wv, NULL, D, D, v + (size_t)c * D, D, 0);
+        matmul_qkv(m, &s, ain, D, Lr, &ly->wq, &ly->wk, &ly->wv, D, D, q + (size_t)c * D, k + (size_t)c * D,
+                   v + (size_t)c * D, D);
         rope(q + (size_t)c * D, Lr, D, hd, cs + (size_t)c * half, sn + (size_t)c * half);
         rope(k + (size_t)c * D, Lr, D, hd, cs + (size_t)c * half, sn + (size_t)c * half);
         for (int i = 0; i < c; i++) {
