@@ -1238,6 +1238,50 @@ static void att_task(void *ctx, int t, int thread) {
             for (int d = 0; d < 16; d++) vst1q_f32(oi + 4 * d, ov[d]);
             continue;
         }
+#elif QSEL_AVX2
+        if (hd == 64) {
+            /* Keep dot's two FMA chains and its horizontal reduction. */
+            __m256 q0 = _mm256_loadu_ps(qi + 0);
+            __m256 q1 = _mm256_loadu_ps(qi + 8);
+            __m256 q2 = _mm256_loadu_ps(qi + 16);
+            __m256 q3 = _mm256_loadu_ps(qi + 24);
+            __m256 q4 = _mm256_loadu_ps(qi + 32);
+            __m256 q5 = _mm256_loadu_ps(qi + 40);
+            __m256 q6 = _mm256_loadu_ps(qi + 48);
+            __m256 q7 = _mm256_loadu_ps(qi + 56);
+            for (int p = b; p < e; p++) {
+                const float *kj = a->k + (size_t)a->cols[p] * D + h * 64;
+                __m256 s0 = _mm256_setzero_ps(), s1 = s0;
+                s0 = _mm256_fmadd_ps(q0, _mm256_loadu_ps(kj + 0), s0);
+                s1 = _mm256_fmadd_ps(q1, _mm256_loadu_ps(kj + 8), s1);
+                s0 = _mm256_fmadd_ps(q2, _mm256_loadu_ps(kj + 16), s0);
+                s1 = _mm256_fmadd_ps(q3, _mm256_loadu_ps(kj + 24), s1);
+                s0 = _mm256_fmadd_ps(q4, _mm256_loadu_ps(kj + 32), s0);
+                s1 = _mm256_fmadd_ps(q5, _mm256_loadu_ps(kj + 40), s1);
+                s0 = _mm256_fmadd_ps(q6, _mm256_loadu_ps(kj + 48), s0);
+                s1 = _mm256_fmadd_ps(q7, _mm256_loadu_ps(kj + 56), s1);
+                s0 = _mm256_add_ps(s0, s1);
+                __m128 sum = _mm_add_ps(_mm256_castps256_ps128(s0), _mm256_extractf128_ps(s0, 1));
+                sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+                sc[p - b] = _mm_cvtss_f32(_mm_add_ss(sum, _mm_shuffle_ps(sum, sum, 1))) * m->scale;
+            }
+            float mx = maxf_n(sc, e - b);
+            float inv = 1.0f / sumexp_n(sc, e - b, mx, 1);
+            __m256 ov[8];
+            for (int d = 0; d < 8; d++) ov[d] = _mm256_setzero_ps();
+            /* Vectorize across channels only. Preserve key order and the
+             * separate multiply and add of the precise scalar build. */
+            for (int p = b; p < e; p++) {
+                __m256 w = _mm256_set1_ps(sc[p - b] * inv);
+                const float *vj = a->v + (size_t)a->cols[p] * D + h * 64;
+                for (int d = 0; d < 8; d++) {
+                    __m256 v = _mm256_loadu_ps(vj + 8 * d);
+                    ov[d] = _mm256_add_ps(ov[d], _mm256_mul_ps(w, v));
+                }
+            }
+            for (int d = 0; d < 8; d++) _mm256_storeu_ps(oi + 8 * d, ov[d]);
+            continue;
+        }
 #endif
         for (int p = b; p < e; p++) sc[p - b] = dot(qi, a->k + (size_t)a->cols[p] * D + h * hd, hd) * m->scale;
         float mx = maxf_n(sc, e - b);
