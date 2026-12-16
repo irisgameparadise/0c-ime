@@ -604,6 +604,32 @@ static void pack_x(const float *x, int ldx, int rows, int k, float *xt) {
     for (int t = 0; t < rows; t += 8) {
         float *o = xt + (size_t)t * k;
         int mw = rows - t < 8 ? rows - t : 8;
+#if QSEL_AVX2
+        if (mw == 8 && k % 8 == 0) {
+            for (int p = 0; p < k; p += 8) {
+                const float *r = x + (size_t)t * ldx + p;
+                __m256 v[8], lo[4], hi[4], col[8];
+                for (int i = 0; i < 8; i++) v[i] = _mm256_loadu_ps(r + (size_t)i * ldx);
+                for (int i = 0; i < 4; i++) {
+                    lo[i] = _mm256_unpacklo_ps(v[2 * i], v[2 * i + 1]);
+                    hi[i] = _mm256_unpackhi_ps(v[2 * i], v[2 * i + 1]);
+                }
+                /* Two 4-row groups, columns j and j+4 in opposite lanes. */
+                for (int i = 0; i < 4; i += 2) {
+                    col[2 * i] = _mm256_shuffle_ps(lo[i], lo[i + 1], 0x44);
+                    col[2 * i + 1] = _mm256_shuffle_ps(lo[i], lo[i + 1], 0xee);
+                    col[2 * i + 2] = _mm256_shuffle_ps(hi[i], hi[i + 1], 0x44);
+                    col[2 * i + 3] = _mm256_shuffle_ps(hi[i], hi[i + 1], 0xee);
+                }
+                for (int j = 0; j < 4; j++) {
+                    float *dst = o + (size_t)(p + j) * 8;
+                    _mm256_storeu_ps(dst, _mm256_permute2f128_ps(col[j], col[j + 4], 0x20));
+                    _mm256_storeu_ps(dst + 32, _mm256_permute2f128_ps(col[j], col[j + 4], 0x31));
+                }
+            }
+            continue;
+        }
+#endif
         for (int i = 0; i < mw; i++) {
             const float *r = x + (size_t)(t + i) * ldx;
             for (int p = 0; p < k; p++) o[(size_t)p * 8 + i] = r[p];
