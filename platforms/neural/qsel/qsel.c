@@ -604,6 +604,32 @@ static void pack_x(const float *x, int ldx, int rows, int k, float *xt) {
     for (int t = 0; t < rows; t += 8) {
         float *o = xt + (size_t)t * k;
         int mw = rows - t < 8 ? rows - t : 8;
+#if QSEL_AVX2
+        if (mw == 8 && k % 8 == 0) {
+            for (int p = 0; p < k; p += 8) {
+                const float *r = x + (size_t)t * ldx + p;
+                __m256 v[8], lo[4], hi[4], col[8];
+                for (int i = 0; i < 8; i++) v[i] = _mm256_loadu_ps(r + (size_t)i * ldx);
+                for (int i = 0; i < 4; i++) {
+                    lo[i] = _mm256_unpacklo_ps(v[2 * i], v[2 * i + 1]);
+                    hi[i] = _mm256_unpackhi_ps(v[2 * i], v[2 * i + 1]);
+                }
+                /* Two 4-row groups, columns j and j+4 in opposite lanes. */
+                for (int i = 0; i < 4; i += 2) {
+                    col[2 * i] = _mm256_shuffle_ps(lo[i], lo[i + 1], 0x44);
+                    col[2 * i + 1] = _mm256_shuffle_ps(lo[i], lo[i + 1], 0xee);
+                    col[2 * i + 2] = _mm256_shuffle_ps(hi[i], hi[i + 1], 0x44);
+                    col[2 * i + 3] = _mm256_shuffle_ps(hi[i], hi[i + 1], 0xee);
+                }
+                for (int j = 0; j < 4; j++) {
+                    float *dst = o + (size_t)(p + j) * 8;
+                    _mm256_storeu_ps(dst, _mm256_permute2f128_ps(col[j], col[j + 4], 0x20));
+                    _mm256_storeu_ps(dst + 32, _mm256_permute2f128_ps(col[j], col[j + 4], 0x31));
+                }
+            }
+            continue;
+        }
+#endif
         for (int i = 0; i < mw; i++) {
             const float *r = x + (size_t)(t + i) * ldx;
             for (int p = 0; p < k; p++) o[(size_t)p * 8 + i] = r[p];
@@ -1151,6 +1177,43 @@ static void matmul(qsel_model *m, const scratch_t *s, int same, const float *x, 
     run(m, mm_task, &j, (n + ACC_NT - 1) / ACC_NT);
 }
 
+typedef struct {
+    mm_t m[3];
+    int per;
+} mm3_t;
+
+static void mm3_task(void *ctx, int t, int thread) {
+    mm3_t *j = ctx;
+    int i = 0;
+    if (t >= j->per) {
+        t -= j->per;
+        i = 1;
+        if (t >= j->per) {
+            t -= j->per;
+            i = 2;
+        }
+    }
+    mm_task(&j->m[i], t, thread);
+}
+
+/* Three matmuls sharing the same x and dimensions in one thread-pool round. */
+static void matmul_qkv(qsel_model *m, const scratch_t *s, const float *x, int ldx, int rows, const q4mat *wq,
+                       const q4mat *wk, const q4mat *wv, int n, int k, float *q, float *kout, float *v, int ldy) {
+#ifndef QSEL_ACCELERATE
+    pack_x(x, ldx, rows, k, s->xt);
+#endif
+    int per = (n + ACC_NT - 1) / ACC_NT;
+    mm3_t j = {
+        {
+            {x, s->xt, rows, ldx, wq, NULL, n, k, q, ldy, 0, s->panels, s->kmax},
+            {x, s->xt, rows, ldx, wk, NULL, n, k, kout, ldy, 0, s->panels, s->kmax},
+            {x, s->xt, rows, ldx, wv, NULL, n, k, v, ldy, 0, s->panels, s->kmax},
+        },
+        per,
+    };
+    run(m, mm3_task, &j, 3 * per);
+}
+
 /* ---- attention ---- */
 
 typedef struct {
@@ -1210,6 +1273,50 @@ static void att_task(void *ctx, int t, int thread) {
                 for (int d = 0; d < 16; d++) ov[d] = vfmaq_f32(ov[d], vld1q_f32(vj + 4 * d), wv);
             }
             for (int d = 0; d < 16; d++) vst1q_f32(oi + 4 * d, ov[d]);
+            continue;
+        }
+#elif QSEL_AVX2
+        if (hd == 64) {
+            /* Keep dot's two FMA chains and its horizontal reduction. */
+            __m256 q0 = _mm256_loadu_ps(qi + 0);
+            __m256 q1 = _mm256_loadu_ps(qi + 8);
+            __m256 q2 = _mm256_loadu_ps(qi + 16);
+            __m256 q3 = _mm256_loadu_ps(qi + 24);
+            __m256 q4 = _mm256_loadu_ps(qi + 32);
+            __m256 q5 = _mm256_loadu_ps(qi + 40);
+            __m256 q6 = _mm256_loadu_ps(qi + 48);
+            __m256 q7 = _mm256_loadu_ps(qi + 56);
+            for (int p = b; p < e; p++) {
+                const float *kj = a->k + (size_t)a->cols[p] * D + h * 64;
+                __m256 s0 = _mm256_setzero_ps(), s1 = s0;
+                s0 = _mm256_fmadd_ps(q0, _mm256_loadu_ps(kj + 0), s0);
+                s1 = _mm256_fmadd_ps(q1, _mm256_loadu_ps(kj + 8), s1);
+                s0 = _mm256_fmadd_ps(q2, _mm256_loadu_ps(kj + 16), s0);
+                s1 = _mm256_fmadd_ps(q3, _mm256_loadu_ps(kj + 24), s1);
+                s0 = _mm256_fmadd_ps(q4, _mm256_loadu_ps(kj + 32), s0);
+                s1 = _mm256_fmadd_ps(q5, _mm256_loadu_ps(kj + 40), s1);
+                s0 = _mm256_fmadd_ps(q6, _mm256_loadu_ps(kj + 48), s0);
+                s1 = _mm256_fmadd_ps(q7, _mm256_loadu_ps(kj + 56), s1);
+                s0 = _mm256_add_ps(s0, s1);
+                __m128 sum = _mm_add_ps(_mm256_castps256_ps128(s0), _mm256_extractf128_ps(s0, 1));
+                sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+                sc[p - b] = _mm_cvtss_f32(_mm_add_ss(sum, _mm_shuffle_ps(sum, sum, 1))) * m->scale;
+            }
+            float mx = maxf_n(sc, e - b);
+            float inv = 1.0f / sumexp_n(sc, e - b, mx, 1);
+            __m256 ov[8];
+            for (int d = 0; d < 8; d++) ov[d] = _mm256_setzero_ps();
+            /* Vectorize across channels only. Preserve key order and the
+             * separate multiply and add of the precise scalar build. */
+            for (int p = b; p < e; p++) {
+                __m256 w = _mm256_set1_ps(sc[p - b] * inv);
+                const float *vj = a->v + (size_t)a->cols[p] * D + h * 64;
+                for (int d = 0; d < 8; d++) {
+                    __m256 v = _mm256_loadu_ps(vj + 8 * d);
+                    ov[d] = _mm256_add_ps(ov[d], _mm256_mul_ps(w, v));
+                }
+            }
+            for (int d = 0; d < 8; d++) _mm256_storeu_ps(oi + 8 * d, ov[d]);
             continue;
         }
 #endif
@@ -1569,9 +1676,8 @@ static int forward(qsel_model *m, const qsel_inputs *in, float *scores, float *p
             for (int i = c; i < L; i++) layernorm(x + (size_t)i * D, ly->attn_norm, hb + (size_t)i * D, D, m->eps);
             ain = hc;
         }
-        matmul(m, &s, REPACK, ain, D, Lr, &ly->wq, NULL, D, D, q + (size_t)c * D, D, 0);
-        matmul(m, &s, SAME_X, ain, D, Lr, &ly->wk, NULL, D, D, k + (size_t)c * D, D, 0);
-        matmul(m, &s, SAME_X, ain, D, Lr, &ly->wv, NULL, D, D, v + (size_t)c * D, D, 0);
+        matmul_qkv(m, &s, ain, D, Lr, &ly->wq, &ly->wk, &ly->wv, D, D, q + (size_t)c * D, k + (size_t)c * D,
+                   v + (size_t)c * D, D);
         rope(q + (size_t)c * D, Lr, D, hd, cs + (size_t)c * half, sn + (size_t)c * half);
         rope(k + (size_t)c * D, Lr, D, hd, cs + (size_t)c * half, sn + (size_t)c * half);
         for (int i = 0; i < c; i++) {
