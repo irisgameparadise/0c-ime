@@ -86,7 +86,10 @@ int main(int argc, char **argv) {
         float one;
         uint16_t h = (uint16_t)i;
         qsel_f16_to_f32(&h, &one, 1);
-        if (bits_of(dst[i]) != bits_of(one)) {
+        uint32_t a = bits_of(dst[i]), b = bits_of(one);
+        /* On AArch64 the batch uses vcvt_f32_f16, which quiets a signaling NaN, while a single value goes
+         * through the scalar, which keeps it. That one-bit difference is expected (qsel_f16_ref.py checks it). */
+        if (a != b && !((a ^ b) == 0x00400000u && (a & 0x7fc00000u) == 0x7fc00000u && (h & 0x7c00u) == 0x7c00u)) {
             fprintf(stderr, "batch disagrees at %d\n", i);
             return 1;
         }
