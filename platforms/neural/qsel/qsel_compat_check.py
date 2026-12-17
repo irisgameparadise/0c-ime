@@ -11,6 +11,8 @@
 需要 numpy。任何一項不符以非 0 結束。
 """
 import argparse
+import ctypes
+import hashlib
 import os
 import struct
 import sys
@@ -26,6 +28,29 @@ def version(path):
         return struct.unpack('<I', f.read(12)[8:12])[0]
 
 
+QSEL_EFORMAT = 2
+
+
+def open_rc(lib, path):
+    """qsel_open 的回傳碼（0 成功）。舊讀取器的拒絕必須是 QSEL_EFORMAT；ENOMEM／EIO 不算拒讀證據。"""
+    L = ctypes.CDLL(lib)
+    L.qsel_open.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+    h = ctypes.c_void_p()
+    rc = L.qsel_open(path.encode(), None, 1, ctypes.byref(h))
+    if rc == 0:
+        L.qsel_close.argtypes = [ctypes.c_void_p]
+        L.qsel_close(h)
+    return rc
+
+
+def sha(path):
+    d = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for c in iter(lambda: f.read(1 << 20), b''):
+            d.update(c)
+    return d.hexdigest()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--old-lib', required=True)
@@ -34,6 +59,8 @@ def main():
     ap.add_argument('--f16', required=True)
     ap.add_argument('--extra', nargs='*', default=[])
     ap.add_argument('--cases', type=int, default=50)
+    ap.add_argument('--orig-f32', help='原版（0ee4f3c）轉檔器對同一個 model.onnx 轉出的檔：本樹預設 f32 輸出必須整檔 sha256 相同')
+    ap.add_argument('--f16-again', help='同一個 model.onnx 再轉一次 -weights f16 的檔：必須與 --f16 整檔 sha256 相同')
     args = ap.parse_args()
     bad = 0
     if version(args.f32) != 2:
@@ -52,16 +79,23 @@ def main():
     for p in [args.f16] + args.extra:
         v = version(p)
         Qsel(args.new_lib, p, None, 1)  # 新讀取器必須能開
-        try:
-            Qsel(args.old_lib, p, None, 1)
-        except RuntimeError as e:
-            print(f'{os.path.basename(p)}: version {v}; new reader opens it; old reader refuses: {e}')
+        rc = open_rc(args.old_lib, p)
+        if rc == QSEL_EFORMAT:
+            print(f'{os.path.basename(p)}: version {v}; new reader opens it; old reader qsel_open returns QSEL_EFORMAT (2)')
         else:
-            print(f'FAIL: old reader opened {p}')
+            print(f'FAIL: old reader qsel_open({p}) returned {rc}, want QSEL_EFORMAT (2)')
             bad += 1
         if v < 3:
             print(f'FAIL: {p} carries new dtypes but is version {v}')
             bad += 1
+    if args.orig_f32:
+        a, c = sha(args.orig_f32), sha(args.f32)
+        print(f'default f32 output sha256 {c} vs original converter {a}: ' + ('same' if a == c else 'DIFFERENT'))
+        bad += a != c
+    if args.f16_again:
+        a, c = sha(args.f16), sha(args.f16_again)
+        print(f'f16 conversion twice: {a} vs {c}: ' + ('same' if a == c else 'DIFFERENT'))
+        bad += a != c
     print('ok' if not bad else 'FAIL')
     sys.exit(1 if bad else 0)
 
