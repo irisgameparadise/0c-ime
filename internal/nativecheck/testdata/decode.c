@@ -10,6 +10,7 @@
 #include "search.h"
 #include "session_internal.h"
 #include "tokens.h"
+#include "cert.h"
 #include "package.h"
 #include "user_file.h"
 #include <assert.h>
@@ -379,6 +380,81 @@ static size_t bounds_pack(void *host, const void *packed, size_t bytes, float *l
     return zc_worker_score_bounds(p->worker,packed,bytes,lo,hi,rows);
 }
 
+// certreq：逐請求重放 rerank.Request（每行一個 JSON）。不經解碼器，所以沒有 veto／拼法限制（等於全部不擋，
+// 認證率是保守估計）。bounds 開時認證失敗才走精確評分；關時每題精確評分。
+// 輸出 n、認證成功／失敗、精確評分（＝冷列讀取）題數、認證與精確決策不同的題數。
+static void certreq(const char *path, const zc_rerank_options *opt) {
+    FILE *f=fopen(path,"rb");
+    assert(f);
+    static char buf[1<<20];
+    long n=0, ok=0, fail=0, cold=0, diff=0, scorefail=0;
+    while (fgets(buf,sizeof buf,f)) {
+        yyjson_doc *rm=yyjson_read(buf,strlen(buf),0);
+        if (!rm) continue;
+        yyjson_val *r=yyjson_doc_get_root(rm);
+        zc_syllable reading[ZC_SEQ_MAX]={0};
+        yyjson_val *tones=yyjson_obj_get(r,"tone_known"), *cands=yyjson_obj_get(r,"candidates"), *item, *g;
+        bool known[ZC_SEQ_MAX]={0};
+        size_t i,max;
+        zc_seq_candidate rows[ZC_SEQ_CANDIDATES];
+        zc_segment segments[ZC_SEQ_CANDIDATES][ZC_SEQ_MAX];
+        yyjson_arr_foreach(tones,i,max,item) known[i]=yyjson_is_true(item);
+        yyjson_val *rd=yyjson_obj_get(r,"reading");
+        yyjson_arr_foreach(rd,i,max,item) strcpy(reading[i].text,yyjson_get_str(item));
+        yyjson_arr_foreach(cands,i,max,item) {
+            yyjson_val *segs=yyjson_obj_get(item,"segments");
+            rows[i]=(zc_seq_candidate){yyjson_get_str(yyjson_obj_get(item,"text")),
+                {segments[i],yyjson_arr_size(segs),yyjson_get_num(yyjson_obj_get(item,"log_score"))}};
+            size_t j,lim;
+            yyjson_arr_foreach(segs,j,lim,g) {
+                const char *word=yyjson_get_str(yyjson_obj_get(g,"Word"));
+                segments[i][j]=(zc_segment){.start=yyjson_get_uint(yyjson_obj_get(g,"Start")),
+                    .end=yyjson_get_uint(yyjson_obj_get(g,"End")),.partial=yyjson_is_true(yyjson_obj_get(g,"Partial")),
+                    .entry={.surface=word,.bytes=strlen(word),.correction=yyjson_is_true(yyjson_obj_get(g,"Correction"))}};
+            }
+        }
+        const char *ctx=yyjson_get_str(yyjson_obj_get(r,"context"));
+        zc_seq_request q={.context=ctx ? ctx : "",.reading=reading,.length=yyjson_arr_size(rd),
+            .tone_known=tones ? known : NULL,.tone_count=yyjson_arr_size(tones),.candidates=rows,
+            .count=yyjson_arr_size(cands),.allow_partial=yyjson_is_true(yyjson_obj_get(r,"allow_partial")),
+            .text_only=!strcmp(yyjson_get_str(yyjson_obj_get(r,"mode")) ? yyjson_get_str(yyjson_obj_get(r,"mode")) : "","text"),
+            .digit_before=yyjson_is_true(yyjson_obj_get(r,"digit_before"))};
+        if (q.count<2) { yyjson_doc_free(rm); continue; }
+        size_t len=q.length;
+        double weight=len==1 ? opt->text_weight : (*q.context || q.digit_before) ? opt->weight : fmin(opt->weight,len<=3 ? 0.5 : 1);
+        double margin=len==1 ? opt->text_margin : opt->margin;
+        ++n;
+        double lo[ZC_SEQ_CANDIDATES], hi[ZC_SEQ_CANDIDATES], ex[ZC_SEQ_CANDIDATES];
+        bool certified=false;
+        zc_cert_result res={0};
+        if (opt->model.bounds && zc_score_sequence_bounds(&opt->model,&q,lo,hi)) {
+            bool z[ZC_SEQ_CANDIDATES]={0}, sup[ZC_SEQ_CANDIDATES];
+            for (size_t k=0; k<q.count; ++k) {
+                sup[k]=true;
+                for (size_t j=0; j<rows[k].path.count; ++j) if (segments[k][j].entry.correction || segments[k][j].partial) sup[k]=false;
+            }
+            zc_cert_state st[ZC_SEQ_CANDIDATES];
+            zc_cert_states(q.count,lo,hi,weight,z,z,st);
+            certified=zc_cert_decide(rows,q.count,lo,hi,weight,margin,opt->hint_gap,true,st,sup,getenv("QSEL_CERT") && !strcmp(getenv("QSEL_CERT"),"first"),&res);
+        }
+        if (certified) ++ok; else { if (opt->model.bounds) ++fail; ++cold; }
+        // ZUIN_TEST_CERTREQ_NOCHECK=1：認證成功的題不另做精確評分（量冷列讀取時用，不比對決策）。
+        if (certified && getenv("ZUIN_TEST_CERTREQ_NOCHECK")) { yyjson_doc_free(rm); continue; }
+        bool have=zc_score_sequence(&opt->model,&q,ex);
+        if (!have) { ++scorefail; yyjson_doc_free(rm); continue; }
+        if (certified) {
+            zc_decision d=zc_decide(rows,q.count,ex,weight,margin,NULL);
+            bool hint=opt->hint_gap>0 && d.second!=SIZE_MAX && d.gap<opt->hint_gap;
+            if (hint) { bool s=true; for (size_t j=0; j<rows[d.second].path.count; ++j) if (segments[d.second][j].entry.correction || segments[d.second][j].partial) s=false; hint=s; }
+            if (d.winner!=res.winner || hint!=res.hint) ++diff;
+        }
+        yyjson_doc_free(rm);
+    }
+    fclose(f);
+    printf("certreq n=%ld cert_ok=%ld cert_fail=%ld cold_reads=%ld decision_diff=%ld score_fail=%ld\n",n,ok,fail,cold,diff,scorefail);
+}
+
+
 static bool comma(void *host, const int64_t *ids, size_t n, float *probs) {
     ++*(int *)host;
     assert(n==4 && ids[0]==1 && ids[1]==7 &&
@@ -724,6 +800,9 @@ int run_driver(int argc, char **argv) {
             if (zc_package_lowrank(package) && !getenv("ZUIN_TEST_NO_BOUNDS")) rank.model.bounds=bounds_pack;
             else rank.model.bounds=NULL;
             puts("0");
+        } else if (!strcmp(line,"certreq")) {
+            assert(worker);
+            certreq(first,&rank);
         } else if (!strcmp(line,"rescore")) {
             printf("%d\n",zc_rescore(session));
         } else if (!strcmp(line,"ctx")) {
