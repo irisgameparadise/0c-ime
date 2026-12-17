@@ -239,7 +239,7 @@ def dictionary_of(data):
 
 
 # worker 內嵌建置時原始碼的 SHA-256（platforms/neural/qsel 的 Makefile 與 build_windows.cmd 依這個順序串起來算）
-WORKER_SOURCES = ("worker.c", "qsel.c", "qsel.h", "qsel_variant.h", "qsel_dispatch.c", "qsel_win.h",
+WORKER_SOURCES = ("worker.c", "qsel.c", "qsel.h", "qsel_f16.h", "qsel_variant.h", "qsel_dispatch.c", "qsel_win.h",
                   "qsel_lowrank.c", "qsel_lowrank.h", "qsel_disk.c", "qsel_disk.h")
 SOURCE_TAG = b"0CNEURAL-SOURCE:"
 

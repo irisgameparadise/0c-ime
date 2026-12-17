@@ -11,6 +11,7 @@
 | 檔案 | 用途 |
 |---|---|
 | `qsel.h`、`qsel.c` | 推論函式庫（C11＋pthreads；arm64 用 NEON，Apple 可選 Accelerate；Windows 經 `qsel_win.h` 改用 Win32 執行緒與檔案映射） |
+| `qsel_f16.h` | binary16 權重轉 fp32：arm64 用 `vcvt_f32_f16`，其他用位元轉換。x86 的 AVX2 版改走 F16C，不經這個迴圈 |
 | `qsel_dispatch.c`、`qsel_variant.h` | x86 把 `qsel.c` 編兩份（一般 C 與 AVX2＋FMA），依 CPU 選一份；`QSEL_NO_AVX2=1` 強制一般 C 版 |
 | `worker.c` | 桌面 worker `0c-neural`（stdin／stdout 二進位協定） |
 | `build_windows.cmd` | 在 Windows 以 MSVC 建 `0c-neural.exe`（`/MT` 靜態連結 C 執行階段） |

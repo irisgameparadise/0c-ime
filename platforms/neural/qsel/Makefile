@@ -18,7 +18,7 @@ CFLAGS ?= -O3
 override CFLAGS += -std=c11 -Wall -Wextra
 LDLIBS = -lm -lpthread
 PY ?= python3
-SRC = qsel.c qsel.h qsel_variant.h qsel_dispatch.c qsel_win.h qsel_lowrank.h qsel_disk.h
+SRC = qsel.c qsel.h qsel_f16.h qsel_variant.h qsel_dispatch.c qsel_win.h qsel_lowrank.h qsel_disk.h
 ARCH := $(shell $(CC) -dumpmachine)
 ifneq ($(findstring apple-darwin,$(ARCH)),)
 # macOS：跟 App 一樣從 13.0 起都能跑（不指定時最低版本是建置機的系統版本）
@@ -60,7 +60,7 @@ $(BUILD)/libqsel.so: $(QSEL_OBJS)
 
 # 0c-neural：0c-server 啟動的原生 worker（worker.c）。內嵌原始碼的 SHA-256（依 WORKER_SOURCES 的順序串起來算，
 # 跟 build_windows.cmd、scripts/hf_models.py 相同），打包時核對出貨的 worker 是這份原始碼建的。
-WORKER_SOURCES = worker.c qsel.c qsel.h qsel_variant.h qsel_dispatch.c qsel_win.h qsel_lowrank.c qsel_lowrank.h qsel_disk.c qsel_disk.h
+WORKER_SOURCES = worker.c qsel.c qsel.h qsel_f16.h qsel_variant.h qsel_dispatch.c qsel_win.h qsel_lowrank.c qsel_lowrank.h qsel_disk.c qsel_disk.h
 SOURCE_SHA = $(shell cat $(WORKER_SOURCES) | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)
 $(BUILD)/0c-neural: $(WORKER_SOURCES) $(QSEL_OBJS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -DQSEL_SOURCE_SHA='"$(SOURCE_SHA)"' -o $@ worker.c $(QSEL_OBJS) $(LDLIBS)
@@ -88,9 +88,9 @@ lowrank-test: $(BUILD)/qsel_lowrank_test
 $(BUILD)/qsel_bench: qsel_bench.c $(QSEL_OBJS)
 	$(CC) $(CFLAGS) -o $@ qsel_bench.c $(QSEL_OBJS) $(LDLIBS)
 
-$(BUILD)/qsel_f16_test: qsel_f16_test.c qsel_f16.c qsel_f16.h
+$(BUILD)/qsel_f16_test: qsel_f16_test.c qsel_f16.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ qsel_f16_test.c qsel_f16.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ qsel_f16_test.c
 ifneq ($(filter x86_64-%,$(ARCH)),)
 $(BUILD)/qsel_f16_f16c_test: qsel_f16_f16c_test.c qsel_f16.h
 	@mkdir -p $(BUILD)

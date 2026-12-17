@@ -8,8 +8,8 @@ the payload. F16C and AArch64 vcvt_f32_f16 quiet it. A mix of the two, or any
 other difference, fails.
 
 How this was meant to be run
-- x86 or any host without NEON: build qsel_f16_test.c + qsel_f16.c as plain C
-  (no -mavx2) and pass that executable here. That runs the scalar body.
+- x86 or any host without NEON: build qsel_f16_test.c as plain C (no -mavx2)
+  and pass that executable here. The converter is the static inline in qsel_f16.h.
 - Same x86 host, optional: build qsel_f16_f16c_test.c with AVX2+F16C and pass
   it as --f16c. That compares the scalar with _mm256_cvtph_ps. It does not
   execute the NEON body.
@@ -19,8 +19,9 @@ How this was meant to be run
 
 Cross compile (assembly only, not execution), from this directory:
 
-  clang --target=aarch64-linux-gnu -march=armv8.2-a+fp16 -O2 -std=c11 -S -o qsel_f16.s qsel_f16.c
+  clang --target=aarch64-linux-gnu -O2 -std=c11 -S -o qsel_f16.s qsel_f16_neon.c
 
+where qsel_f16_neon.c only includes qsel_f16.h and calls qsel_f16_to_f32.
 qsel_f16.s must contain fcvtl. Pass it as --neon-asm. Do not read a successful
 cross compile as an AArch64 execution.
 """
@@ -165,7 +166,7 @@ def main():
     parser.add_argument("--exe", help="qsel_f16_test executable; it writes the dump given as its argument")
     parser.add_argument("--dump", help="existing little-endian dump of 65536 binary32 patterns")
     parser.add_argument("--f16c", help="qsel_f16_f16c_test executable (x86 F16C cross-check)")
-    parser.add_argument("--neon-asm", help="AArch64 assembly of qsel_f16.c; checked for fcvt, not executed")
+    parser.add_argument("--neon-asm", help="AArch64 assembly of a caller of qsel_f16_to_f32; checked for fcvt, not executed")
     args = parser.parse_args()
     bad = self_check()
     dump = args.dump

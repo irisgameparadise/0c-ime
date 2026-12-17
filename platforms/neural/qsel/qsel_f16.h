@@ -15,6 +15,9 @@
 #define QSEL_F16_H
 
 #include <stdint.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 static inline float qsel_f16_to_f32_scalar(uint16_t h) {
     uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
@@ -48,7 +51,18 @@ static inline float qsel_f16_to_f32_scalar(uint16_t h) {
 }
 
 /* n < 0 is treated as an empty conversion. n == 0 does not read src or dst.
- * For n > 0, src is 2-byte aligned and dst is 4-byte aligned. */
-void qsel_f16_to_f32(const uint16_t *src, float *dst, int n);
+ * For n > 0, src is 2-byte aligned and dst is 4-byte aligned.
+ * The x86 AVX2 path does not call this; it uses F16C and this scalar for a tail. */
+static inline void qsel_f16_to_f32(const uint16_t *src, float *dst, int n) {
+    int i = 0;
+    if (n <= 0) return;
+#if defined(__aarch64__)
+    for (; i + 4 <= n; i += 4) {
+        float16x4_t h = vreinterpret_f16_u16(vld1_u16(src + i));
+        vst1q_f32(dst + i, vcvt_f32_f16(h));
+    }
+#endif
+    for (; i < n; i++) dst[i] = qsel_f16_to_f32_scalar(src[i]);
+}
 
 #endif

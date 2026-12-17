@@ -20,6 +20,7 @@
 #include "qsel_variant.h"
 #endif
 #include "qsel.h"
+#include "qsel_f16.h"
 #include "qsel_disk.h"
 #include "qsel_lowrank.h"
 
@@ -52,8 +53,8 @@
 #else
 #define QSEL_AVX2 0
 #endif
-/* 半精度權重（dtype 4）：x86 用 F16C 轉換（qsel_dispatch.c 只在 CPU 有 F16C 時選 AVX2 版；
- * 建置 AVX2 版要加 -mf16c），arm64 用 vcvt，其他用 h2f 的位元運算。 */
+/* 半精度權重（dtype 4）：AVX2 版用 F16C（qsel_dispatch.c 只在 CPU 有 F16C 時選它；
+ * 建置要加 -mf16c）。純 C 與 arm64 用 qsel_f16.h（vcvt_f32_f16，尾數走位元轉換）。 */
 #if QSEL_AVX2 && (defined(__F16C__) || defined(_MSC_VER))
 #define QSEL_F16C 1
 #else
@@ -621,33 +622,16 @@ void qsel_release_pages(qsel_model *m) {
 
 /* ---- kernels ---- */
 
-/* IEEE binary16 → binary32，不依賴硬體：正規數、次正規數、±0、±Inf、NaN（保留 payload 的高位）都精確轉換。 */
-static inline float h2f(uint16_t h) {
-    uint32_t sign = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 31, man = h & 1023, bits;
-    if (e == 0) {
-        float v = ldexpf((float)man, -24); /* 次正規數 man × 2^-24（man < 1024 在 float 內精確） */
-        memcpy(&bits, &v, 4);
-        bits |= sign;
-    } else if (e == 31) {
-        bits = sign | 0x7f800000u | (man << 13);
-    } else {
-        bits = sign | ((e + 112) << 23) | (man << 13);
-    }
-    float f;
-    memcpy(&f, &bits, 4);
-    return f;
-}
-
-/* n 個 binary16 轉成 fp32（n % 8 == 0）。F16C、NEON 與 h2f 對所有 65,536 個位元型樣的結果相同（NaN 之外
- * 逐位元相同；硬體會把 signaling NaN 變 quiet，模型裡沒有 NaN，轉檔器也拒絕非有限值）。 */
+/* n 個 binary16 轉成 fp32（呼叫端傳入的 n 是 8 的倍數）。AVX2 用 F16C；純 C 與 arm64 用 qsel_f16_to_f32。
+ * 三者在 NaN 之外逐位元相同。F16C 與 vcvt 會把 signaling NaN 變成 quiet，模型裡沒有 NaN，轉檔器也拒絕非有限值。 */
 static void h2f_n(const uint16_t *src, float *dst, int n) {
-    int i = 0;
 #if QSEL_F16C
+    int i = 0;
     for (; i + 8 <= n; i += 8) _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(src + i))));
-#elif QSEL_NEON
-    for (; i + 4 <= n; i += 4) vst1q_f32(dst + i, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src + i))));
+    for (; i < n; i++) dst[i] = qsel_f16_to_f32_scalar(src[i]);
+#else
+    qsel_f16_to_f32(src, dst, n);
 #endif
-    for (; i < n; i++) dst[i] = h2f(src[i]);
 }
 
 /* Rows [n0, n0+nr) of w as fp32, row-major [nr][k]; with nr < NT, zero rows up to NT. */
