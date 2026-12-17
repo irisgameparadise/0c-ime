@@ -61,6 +61,8 @@ typedef struct {
 
 // 輸入對應 qsel_score_packed。每個分支各有 count 列，宿主回傳實際填入的列數，失敗回傳 0。
 typedef size_t (*zc_seq_score)(void *host, const void *packed, size_t bytes, float *scores, size_t rows);
+// 區間版評分（選配）。對每列回傳包住精確分數的 [lo,hi]，失敗回傳 0。
+typedef size_t (*zc_seq_bounds)(void *host, const void *packed, size_t bytes, float *lo, float *hi, size_t rows);
 typedef struct {
     const zc_vocab *vocab;
     bool allow_partial, unknown_tones, text_mode, neutral_expand;
@@ -69,6 +71,7 @@ typedef struct {
     size_t neutral_count;
     zc_seq_score score;
     void *host;
+    zc_seq_bounds bounds; // NULL 表示只有精確評分
 } zc_sequence;
 
 // 桌面融合設定。無前文時權重上限為 1，三音節內上限為 0.5。
@@ -84,6 +87,8 @@ typedef struct {
 
 // 評分成功時寫入 count 個分數，輕聲與原音分支取較高者。失敗時不動 scores。
 bool zc_score_sequence(const zc_sequence *p, const zc_seq_request *r, double *scores);
+// 區間版：兩支取大後逐候選的 [lo,hi]。需要 p->bounds，任一端點非有限即失敗。
+bool zc_score_sequence_bounds(const zc_sequence *p, const zc_seq_request *r, double *lo, double *hi);
 
 typedef struct {
     size_t winner, second; // 無提示時 second 為 SIZE_MAX

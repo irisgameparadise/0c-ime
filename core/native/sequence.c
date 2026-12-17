@@ -153,7 +153,7 @@ static void put(uint8_t **at, uint64_t x) {
     for (unsigned i=0; i<8; ++i) *(*at)++=(uint8_t)(x>>(8*i));
 }
 
-static bool score_tree(const seq_tree *t, const zc_sequence *p, size_t count, double *scores) {
+static bool score_tree(const seq_tree *t, const zc_sequence *p, size_t count, double *scores, double *hi_out) {
     size_t l=t->length, n=t->n, rows=t->rows;
     size_t bytes=8*(4+5*l+t->projections+2*rows*n)+l*l;
     uint8_t *buf=calloc(bytes,1);
@@ -179,20 +179,31 @@ static bool score_tree(const seq_tree *t, const zc_sequence *p, size_t count, do
         if (q>=t->shared)
             for (size_t a=q; a!=SIZE_MAX; a=t->nodes[a].parent) mask[a]=1;
     }
-    float raw[MAX_ROWS];
-    size_t got=p->score(p->host,buf,bytes,raw,rows);
+    float raw[MAX_ROWS], raw_hi[MAX_ROWS];
+    size_t got=hi_out ? p->bounds(p->host,buf,bytes,raw,raw_hi,rows) : p->score(p->host,buf,bytes,raw,rows);
     free(buf);
     if (got!=rows) return false;
-    for (size_t i=0; i<rows; ++i) if (!isfinite(raw[i])) return false;
-    for (size_t i=0; i<count; ++i)
-        scores[i]=rows>count && raw[i+count]>raw[i] ? raw[i+count] : raw[i];
+    for (size_t i=0; i<rows; ++i) if (!isfinite(raw[i]) || (hi_out && (!isfinite(raw_hi[i]) || raw_hi[i]<raw[i]))) return false;
+    for (size_t i=0; i<count; ++i) {
+        bool two=rows>count;
+        scores[i]=two && raw[i+count]>raw[i] ? raw[i+count] : raw[i];
+        if (hi_out) hi_out[i]=two && raw_hi[i+count]>raw_hi[i] ? raw_hi[i+count] : raw_hi[i];
+    }
     return true;
 }
 
 bool zc_score_sequence(const zc_sequence *p, const zc_seq_request *r, double *scores) {
     if (!p || !p->score || !p->vocab || !r || !scores) return false;
     seq_tree *t=calloc(1,sizeof(*t));
-    bool ok=t && prepare(t,p,r) && score_tree(t,p,r->count,scores);
+    bool ok=t && prepare(t,p,r) && score_tree(t,p,r->count,scores,NULL);
+    free(t);
+    return ok;
+}
+
+bool zc_score_sequence_bounds(const zc_sequence *p, const zc_seq_request *r, double *lo, double *hi) {
+    if (!p || !p->bounds || !p->vocab || !r || !lo || !hi) return false;
+    seq_tree *t=calloc(1,sizeof(*t));
+    bool ok=t && prepare(t,p,r) && score_tree(t,p,r->count,lo,hi);
     free(t);
     return ok;
 }

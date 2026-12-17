@@ -1,6 +1,7 @@
 #include "rerank.h"
 #include "repeat.h"
 #include "tokens.h"
+#include "cert.h"
 #include <math.h>
 
 enum { TOP=8, CACHE_LIMIT=128, TEXT_BYTES=4*ZC_SEQ_MAX };
@@ -75,8 +76,7 @@ static const char *context(const char *document, size_t limit, const segment *pa
 
 // 模型只讀前文、讀音與依序排列的候選文字。統計分數與否決規則每次重算。
 // 成功結果只重用到這次組字結束，評分失敗一律不快取。
-static bool score(zc_ranking *r, const zc_sequence *model, const zc_seq_request *q, double *out) {
-    char key[4*ZC_SEQ_CONTEXT+4+ZC_SEQ_MAX*(sizeof(zc_syllable)+1)+ZC_SEQ_CANDIDATES*(TEXT_BYTES+1)];
+static size_t score_key(char *key, const zc_seq_request *q) {
     char *p=key;
     *p++=(char)q->length;
     *p++=(char)q->count;
@@ -95,7 +95,20 @@ static bool score(zc_ranking *r, const zc_sequence *model, const zc_seq_request 
         memcpy(p,q->candidates[i].text,len);
         p+=len;
     }
-    bytes=(size_t)(p-key);
+    return (size_t)(p-key);
+}
+
+static bool cached(const zc_ranking *r, const zc_seq_request *q) {
+    char key[4*ZC_SEQ_CONTEXT+4+ZC_SEQ_MAX*(sizeof(zc_syllable)+1)+ZC_SEQ_CANDIDATES*(TEXT_BYTES+1)];
+    size_t bytes=score_key(key,q);
+    for (const zc_score_cache *c=r->cached; c; c=c->next)
+        if (c->bytes==bytes && !memcmp(c->key,key,bytes)) return true;
+    return false;
+}
+
+static bool score(zc_ranking *r, const zc_sequence *model, const zc_seq_request *q, double *out) {
+    char key[4*ZC_SEQ_CONTEXT+4+ZC_SEQ_MAX*(sizeof(zc_syllable)+1)+ZC_SEQ_CANDIDATES*(TEXT_BYTES+1)];
+    size_t bytes=score_key(key,q);
     for (zc_score_cache *c=r->cached; c; c=c->next)
         if (c->bytes==bytes && !memcmp(c->key,key,bytes)) {
             memcpy(out,c->scores,q->count*sizeof(double));
@@ -257,6 +270,45 @@ static bool same_spelling(const zc_decoder *d, const zc_ranked *row,
     return true;
 }
 
+// 反映簡拼與九宮格的拼法限制。與分數無關，回傳 false 表示放棄重排。
+static bool spelling_blocks(const zc_decoder *d, const zc_ranked *rows, size_t kept, const zc_reading_mask *mask,
+                            bool spellings, bool rule, bool *blocked) {
+    if (!rule) return true;
+    zc_syllable first[ZC_SEQ_MAX]={0};
+    if (!same_spelling(d,rows,mask,spellings,first,true)) return false;
+    for (size_t i=1; i<kept; ++i)
+        blocked[i]|=!same_spelling(d,rows+i,mask,spellings,first,false);
+    return true;
+}
+
+// 區間分數的認證路徑。只有模型提供區間、且請求不在快取中才嘗試；認證成功時決策與精確分數相同。
+// 失敗（含任何非有限端點）一律回傳 false，呼叫端走精確分數。區間結果不寫入快取。
+static bool certify(zc_ranking *r, const zc_rerank_options *opt, zc_decoder *d, const zc_syllable *input,
+                    size_t n, zc_ranked *rows, size_t kept, const zc_seq_request *q,
+                    const zc_seq_candidate *candidates, double weight, double margin, bool last,
+                    const zc_reading_mask *mask, bool spellings, bool rule, zc_decision *decision) {
+    if (!opt->model.bounds || !isfinite(weight) || weight<=0 || !isfinite(margin) || margin<0 ||
+        cached(r,q)) return false;
+    double lo[ZC_SEQ_CANDIDATES], hi[ZC_SEQ_CANDIDATES];
+    if (!zc_score_sequence_bounds(&opt->model,q,lo,hi)) return false;
+    // veto 對分數只有一處讀取。分別以「恆不成立」與「恆成立」的哨兵呼叫，得到兩端。
+    double never[ZC_SEQ_CANDIDATES]={0}, always[ZC_SEQ_CANDIDATES]={0};
+    for (size_t i=1; i<kept; ++i) { never[i]=INFINITY; always[i]=-INFINITY; }
+    bool blocked_lo[ZC_SEQ_CANDIDATES]={0}, blocked_hi[ZC_SEQ_CANDIDATES]={0};
+    veto(d,input,n,rows,kept,never,weight,blocked_lo);
+    veto(d,input,n,rows,kept,always,weight,blocked_hi);
+    if (!spelling_blocks(d,rows,kept,mask,spellings,rule,blocked_lo) ||
+        !spelling_blocks(d,rows,kept,mask,spellings,rule,blocked_hi)) return false;
+    zc_cert_state state[ZC_SEQ_CANDIDATES];
+    zc_cert_states(kept,lo,hi,weight,blocked_lo,blocked_hi,state);
+    bool ok[ZC_SEQ_CANDIDATES];
+    for (size_t i=0; i<kept; ++i) ok[i]=supported(rows+i,false);
+    zc_cert_result res;
+    if (!zc_cert_decide(candidates,kept,lo,hi,weight,margin,opt->hint_gap,last,state,ok,&res)) return false;
+    *decision=(zc_decision){res.winner,res.hint ? res.second : SIZE_MAX,0};
+    return true;
+}
+
 void zc_rerank(zc_ranking *r, const zc_rerank_options *opt, zc_decoder *d,
                const zc_reading_row *lat, const zc_syllable *input, size_t n,
                const zc_reading_mask *mask, const char *document,
@@ -332,23 +384,23 @@ void zc_rerank(zc_ranking *r, const zc_rerank_options *opt, zc_decoder *d,
         opt->observe(opt->model.host,&q);
         goto done;
     }
-    double scores[ZC_SEQ_CANDIDATES];
-    if (!score(r,&opt->model,&q,scores)) goto done;
     double weight=n==1 ? opt->text_weight : (*ctx || q.digit_before) ? opt->weight : fmin(opt->weight,n<=3 ? 0.5 : 1);
     // 只有數字、沒有文字前文時，單字模型容易把各位數都當作同一種搭配。
     // 詞庫已觀察到這個位數與首選的搭配，採用短句缺前文時的權重上限。
     if (digits_only &&
         zc_lm_bi(d->lm,d->number_width,zc_lm_find(d->lm,rows[0].text,strlen(rows[0].text)))>0)
         weight=fmin(weight,0.5);
-    bool blocked[ZC_SEQ_CANDIDATES]={0};
-    veto(d,input,n,rows,kept,scores,weight,blocked);
-    if (abbreviated || (nine && !spellings)) {
-        zc_syllable first[ZC_SEQ_MAX]={0};
-        if (!same_spelling(d,rows,mask,spellings,first,true)) goto done;
-        for (size_t i=1; i<kept; ++i)
-            blocked[i]|=!same_spelling(d,rows+i,mask,spellings,first,false);
+    double margin=n==1 ? opt->text_margin : opt->margin;
+    bool spelling_rule=abbreviated || (nine && !spellings);
+    zc_decision decision;
+    if (!certify(r,opt,d,input,n,rows,kept,&q,candidates,weight,margin,last,mask,spellings,spelling_rule,&decision)) {
+        double scores[ZC_SEQ_CANDIDATES];
+        if (!score(r,&opt->model,&q,scores)) goto done;
+        bool blocked[ZC_SEQ_CANDIDATES]={0};
+        veto(d,input,n,rows,kept,scores,weight,blocked);
+        if (!spelling_blocks(d,rows,kept,mask,spellings,spelling_rule,blocked)) goto done;
+        decision=zc_decide(candidates,kept,scores,weight,margin,blocked);
     }
-    zc_decision decision=zc_decide(candidates,kept,scores,weight,n==1 ? opt->text_margin : opt->margin,blocked);
     zc_ranked *winner=rows+decision.winner;
     if (last && opt->hint_gap>0 && decision.second!=SIZE_MAX && decision.gap<opt->hint_gap && supported(rows+decision.second,false)) {
         r->hint=rows[decision.second];

@@ -41,7 +41,7 @@ test-sim:
 NATIVE_OUT ?= build/native
 NATIVE_FLAGS = -std=c17 -O2 -Wall -Wextra -pedantic $(CPPFLAGS) $(CFLAGS) $(NATIVE_CFLAGS)
 NATIVE_LIB = $(NATIVE_OUT)/lib0c-core.a
-NATIVE_OBJ = $(addprefix $(NATIVE_OUT)/,binfmt.o unicode.o custom.o custom_edit.o custom_keys.o zhuyin.o nine.o nine_segment.o spatial.o merge.o predict.o output.o zhconv.o pinyin.o zhuyin_keys.o lexicon.o lm.o personal.o store.o learn.o learned.o habits.o english.o mixed.o prune.o charfreq.o fuzzy.o phonetic.o symbols.o palette.o grapheme.o tokens.o punctuate.o sequence.o nbest.o rerank.o engine.o vocab_query.o preedit.o input_style.o literal_tail.o session.o user_json.o yyjson.o adapt.o decode.o repeat.o prefix.o candidates.o)
+NATIVE_OBJ = $(addprefix $(NATIVE_OUT)/,binfmt.o unicode.o custom.o custom_edit.o custom_keys.o zhuyin.o nine.o nine_segment.o spatial.o merge.o predict.o output.o zhconv.o pinyin.o zhuyin_keys.o lexicon.o lm.o personal.o store.o learn.o learned.o habits.o english.o mixed.o prune.o charfreq.o fuzzy.o phonetic.o symbols.o palette.o grapheme.o tokens.o punctuate.o sequence.o nbest.o rerank.o cert.o engine.o vocab_query.o preedit.o input_style.o literal_tail.o session.o user_json.o yyjson.o adapt.o decode.o repeat.o prefix.o candidates.o)
 
 native-core: $(NATIVE_LIB)
 
