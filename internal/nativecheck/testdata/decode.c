@@ -11,6 +11,10 @@
 #include "session_internal.h"
 #include "tokens.h"
 #include "cert.h"
+#include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #ifdef _WIN32
 typedef long long ssize_t;
 #endif
@@ -383,6 +387,11 @@ static size_t bounds_pack(void *host, const void *packed, size_t bytes, float *l
     return zc_worker_score_bounds(p->worker,packed,bytes,lo,hi,rows);
 }
 
+#ifdef _WIN32
+static long long cr_now_ns(void) { LARGE_INTEGER f,c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return (long long)((double)c.QuadPart*1e9/(double)f.QuadPart); }
+#else
+static long long cr_now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (long long)t.tv_sec*1000000000ll+t.tv_nsec; }
+#endif
 // certreq：逐請求重放 rerank.Request（每行一個 JSON）。不經解碼器，所以沒有 veto／拼法限制（等於全部不擋，
 // 認證率是保守估計）。bounds 開時認證失敗才走精確評分；關時每題精確評分。
 // 輸出 n、認證成功／失敗、精確評分（＝冷列讀取）題數、認證與精確決策不同的題數。
@@ -428,6 +437,9 @@ static void certreq(const char *path, const zc_rerank_options *opt) {
         double margin=len==1 ? opt->text_margin : opt->margin;
         ++n;
         double lo[ZC_SEQ_CANDIDATES], hi[ZC_SEQ_CANDIDATES], ex[ZC_SEQ_CANDIDATES];
+        static FILE *tf; static int tinit;
+        if (!tinit) { tinit=1; if (getenv("ZUIN_TEST_CERTREQ_TIME")) tf=fopen(getenv("ZUIN_TEST_CERTREQ_TIME"),"wb"); }
+        long long t0=tf ? cr_now_ns() : 0;
         // ZUIN_TEST_GAP_OFFSET=δ：把首選的路徑分數平移，使最佳挑戰者的融合差＝門檻+δ（貼近門檻的合成題，與 rerank.c 的測試鉤子相同）。
         if (getenv("ZUIN_TEST_GAP_OFFSET")) {
             double e0[ZC_SEQ_CANDIDATES], gbest=-INFINITY;
@@ -441,17 +453,47 @@ static void certreq(const char *path, const zc_rerank_options *opt) {
         }
         bool certified=false;
         zc_cert_result res={0};
+        bool sup[ZC_SEQ_CANDIDATES], z[ZC_SEQ_CANDIDATES]={0};
+        zc_cert_state st[ZC_SEQ_CANDIDATES];
         if (opt->model.bounds && zc_score_sequence_bounds(&opt->model,&q,lo,hi)) {
-            bool z[ZC_SEQ_CANDIDATES]={0}, sup[ZC_SEQ_CANDIDATES];
             for (size_t k=0; k<q.count; ++k) {
                 sup[k]=true;
                 for (size_t j=0; j<rows[k].path.count; ++j) if (segments[k][j].entry.correction || segments[k][j].partial) sup[k]=false;
             }
-            zc_cert_state st[ZC_SEQ_CANDIDATES];
             zc_cert_states(q.count,lo,hi,weight,z,z,st);
             certified=zc_cert_decide(rows,q.count,lo,hi,weight,margin,opt->hint_gap,true,st,sup,getenv("QSEL_CERT") && !strcmp(getenv("QSEL_CERT"),"first"),&res);
         }
         if (certified) ++ok; else { if (opt->model.bounds) ++fail; ++cold; }
+        if (tf) {
+            // ZUIN_TEST_CERTREQ_TIME=<檔>：速度量測模式。只算到取得決策為止（認證失敗才精確評分），不做另外的比對。
+            // 每行：行序、牆鐘 ns（含區間評分、認證、必要時的精確評分）、是否用了精確評分(讀冷列) 0/1、首選、第二名、提示。
+            zc_decision fin; bool fhint=false; int cold1=0;
+            if (certified) {
+                fin=(zc_decision){res.winner,res.hint ? res.second : SIZE_MAX,0};
+                if (!res.hint_exact) {
+                    double mid[ZC_SEQ_CANDIDATES];
+                    bool dead[ZC_SEQ_CANDIDATES]={0};
+                    for (size_t k=0; k<q.count; ++k) mid[k]=lo[k]/2+hi[k]/2;
+                    for (size_t k=1; k<q.count; ++k) dead[k]=st[k]==ZC_CERT_DEAD || (st[k]==ZC_CERT_UNKNOWN && weight*(mid[k]-mid[0])<=10);
+                    zc_decision est=zc_decide(rows,q.count,mid,weight,margin,dead);
+                    fin.second=est.second; fin.gap=est.gap;
+                }
+                fhint=opt->hint_gap>0 && fin.second!=SIZE_MAX && fin.gap<opt->hint_gap;
+                if (fhint) for (size_t j=0; j<rows[fin.second].path.count; ++j) if (segments[fin.second][j].entry.correction || segments[fin.second][j].partial) fhint=false;
+                if (res.hint_exact) fhint=res.hint;
+            } else {
+                cold1=1;
+                if (zc_score_sequence(&opt->model,&q,ex)) {
+                    fin=zc_decide(rows,q.count,ex,weight,margin,NULL);
+                    fhint=opt->hint_gap>0 && fin.second!=SIZE_MAX && fin.gap<opt->hint_gap;
+                    if (fhint) for (size_t j=0; j<rows[fin.second].path.count; ++j) if (segments[fin.second][j].entry.correction || segments[fin.second][j].partial) fhint=false;
+                } else { fin=(zc_decision){0,SIZE_MAX,0}; ++scorefail; }
+            }
+            long long t1=cr_now_ns();
+            fprintf(tf,"%ld\t%lld\t%d\t%zu\t%zd\t%d\n",n,t1-t0,cold1,fin.winner,fin.second==SIZE_MAX ? (ssize_t)-1 : (ssize_t)fin.second,(int)fhint);
+            yyjson_doc_free(rm);
+            continue;
+        }
         // ZUIN_TEST_CERTREQ_NOCHECK=1：認證成功的題不另做精確評分（量冷列讀取時用，不比對決策）。
         if (certified && getenv("ZUIN_TEST_CERTREQ_NOCHECK")) { yyjson_doc_free(rm); continue; }
         bool have=zc_score_sequence(&opt->model,&q,ex);
