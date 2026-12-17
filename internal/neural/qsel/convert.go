@@ -50,6 +50,7 @@ const (
 const (
 	WeightsF32 = "f32"
 	WeightsF16 = "f16" // 線性層與輸入嵌入／輸出層存成 binary16；norm、bias、其他小表與補標點分類頭維持 fp32
+	WeightsE4  = "e4"  // 隱藏層線性權重存成 E4B11 分塊量化（來自 Options.E4Pack）；輸入嵌入／輸出層 binary16
 )
 
 // Options 是轉檔選項；零值等於預設（f32）。
@@ -57,16 +58,17 @@ type Options struct {
 	Weights string
 	// LowRank 另把選字模型的輸出層（與輸入嵌入共用的那張表）拆成低秩部分與冷列（LRTAB／COLD，見 lowrank.go）；只接 f16。
 	LowRank bool
+	E4Pack  string // Weights＝e4 時的 E4 權重包（e4pack.go）
 }
 
 func (o Options) f16() (bool, error) {
 	switch o.Weights {
 	case "", WeightsF32:
 		return false, nil
-	case WeightsF16:
-		return true, nil
+	case WeightsF16, WeightsE4:
+		return true, nil // e4：嵌入表與輸出層是 binary16
 	}
-	return false, fmt.Errorf("qsel: 不認得的權重格式 %q（f32、f16）", o.Weights)
+	return false, fmt.Errorf("qsel: 不認得的權重格式 %q（f32、f16、e4）", o.Weights)
 }
 
 // slot（同 qsel.c）
@@ -162,8 +164,10 @@ type tensorOut struct {
 }
 
 type conv struct {
-	f16      bool // 線性層與輸入嵌入表存 binary16
-	lowrank  bool // 輸出層拆成 LRTAB／COLD
+	f16      bool                 // 線性層與輸入嵌入表存 binary16
+	lowrank  bool                 // 輸出層拆成 LRTAB／COLD
+	e4       map[string]*e4Tensor // 非 nil：隱藏層線性權重來自 E4 權重包
+	e4used   map[string]bool
 	g        *graph
 	producer map[string]*node
 	users    map[string][]*node
@@ -274,6 +278,15 @@ func (c *conv) putTable(slot int, name string, rows, cols int) {
 func (c *conv) putLinear(slot int, name string, k, n int) {
 	src := c.f32raw(c.dims(name, int64(k), int64(n)))
 	c.used[name] = true
+	if c.e4 != nil {
+		t := c.e4[name]
+		need(t != nil, "E4 權重包沒有 %s", name)
+		need(t.rows == n && t.cols == k, "E4 權重包的 %s 是 %d x %d，應為 %d x %d", name, t.rows, t.cols, n, k)
+		c.e4used[name] = true
+		c.out = append(c.out, tensorOut{slot: slot, dtype: dtE4B11, rows: n, cols: k, size: len(t.data), same: -1, data: func() []byte { return t.data }},
+			tensorOut{slot: slot + 1, dtype: dtU32, rows: 1, cols: n + 1, size: 4 * (n + 1), same: -1, data: t.offBytes})
+		return
+	}
 	if c.f16 {
 		c.out = append(c.out, tensorOut{slot: slot, dtype: dtF16, rows: n, cols: k, size: 2 * k * n, same: -1, data: func() []byte {
 			v, w := src(), make([]uint16, k*n)
@@ -706,6 +719,7 @@ func ConvertWith(model []byte, w io.WriteSeeker, opt Options) (info Info, err er
 	if err != nil {
 		return info, err
 	}
+	var c4 map[string]*e4Tensor
 	defer func() {
 		if r := recover(); r != nil {
 			e, ok := r.(refused)
@@ -719,7 +733,17 @@ func ConvertWith(model []byte, w io.WriteSeeker, opt Options) (info Info, err er
 	if err != nil {
 		return info, err
 	}
-	c := &conv{f16: f16, lowrank: opt.LowRank, g: g, producer: map[string]*node{}, users: map[string][]*node{}, used: map[string]bool{}}
+	if opt.Weights == WeightsE4 {
+		if opt.E4Pack == "" {
+			return info, fmt.Errorf("qsel: -weights e4 要附 E4 權重包")
+		}
+		if c4, err = readE4Pack(opt.E4Pack, model); err != nil {
+			return info, err
+		}
+	} else if opt.E4Pack != "" {
+		return info, fmt.Errorf("qsel: E4 權重包只能搭配 -weights e4")
+	}
+	c := &conv{f16: f16, lowrank: opt.LowRank, e4: c4, e4used: map[string]bool{}, g: g, producer: map[string]*node{}, users: map[string][]*node{}, used: map[string]bool{}}
 	for _, n := range g.Nodes {
 		for _, o := range n.Output {
 			need(c.producer[o] == nil, "%s 有兩個來源", o)
@@ -733,6 +757,9 @@ func ConvertWith(model []byte, w io.WriteSeeker, opt Options) (info Info, err er
 	if opt.LowRank {
 		need(f16 && cfg.kind == KindSelect, "低秩只用於選字模型的 f16 權重（-weights f16 -lowrank）")
 		c.lowRank(cfg.vocab, cfg.hidden)
+	}
+	for name := range c.e4 {
+		need(c.e4used[name], "E4 權重包的 %s 沒有對到 model.onnx 的線性層", name)
 	}
 
 	// 資料段：照 slot 排，每個張量對齊一頁；共用的 slot 指向同一段
@@ -817,7 +844,7 @@ func ConvertWith(model []byte, w io.WriteSeeker, opt Options) (info Info, err er
 	}
 	srcSHA := sha256.Sum256(model)
 	fileVersion := version
-	if c.f16 || hasCold || c.lowrank {
+	if c.f16 || hasCold || c.lowrank || c.e4 != nil {
 		fileVersion = versionNewDtype
 	}
 	h := make([]byte, size)

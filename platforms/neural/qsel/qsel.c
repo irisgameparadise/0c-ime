@@ -86,7 +86,7 @@
 #define FLAG_COLD_TAIL 1u /* offset 420：資料段（與 SHA）之後有冷尾段 */
 #define FLAG_LOWRANK 2u   /* offset 420：低秩檔（槽 528 有 LRTAB），與槽 528 是否存在必須一致 */
 
-enum { DT_F32 = 1, DT_Q4B16 = 2, DT_I64 = 3, DT_F16 = 4, DT_LRTAB = 7, DT_COLD = 8 };
+enum { DT_F32 = 1, DT_Q4B16 = 2, DT_I64 = 3, DT_F16 = 4, DT_E4B11 = 5, DT_U32 = 6, DT_LRTAB = 7, DT_COLD = 8 };
 enum {
     S_EMB_NORM, S_FINAL_NORM, S_HEAD_DENSE, S_HEAD_NORM, S_DEC_EMB, S_BASE_EMB, S_TONE_EMB,
     S_TYPE_EMB, S_OUT_IDS, S_OUT_BIAS, S_OUT_Q, S_OUT_S,
@@ -119,6 +119,9 @@ typedef struct {
     const float *f;   /* fp32 [n][k]；有 f 時 q、s、h 為 NULL */
     int n, k;
     const uint16_t *h; /* binary16 [n][k]，小端；有 h 時 q、s、f 為 NULL */
+    const uint8_t *e;  /* E4B11（dtype 5）：變長分塊，見 e4_row；有 e 時 q、s、f、h 為 NULL */
+    const uint32_t *eo; /* e 的列偏移 [n+1]（位元組，相對 e）；parse 已驗遞增且末項＝e 的長度 */
+    uint64_t elen;
 } q4mat;
 
 typedef struct {
@@ -319,6 +322,7 @@ typedef struct {
     int present, dtype;
     uint32_t rows, cols;
     const uint8_t *ptr;
+    uint64_t len;
 } entry_t;
 
 static int get(const entry_t *e, int slot, int dtype, uint32_t rows, uint32_t cols, const void **out) {
@@ -336,6 +340,21 @@ static int get_q4(const entry_t *e, int qslot, int n, int k, q4mat *w) {
     if (e[qslot].present && e[qslot].dtype == DT_F16) {
         if (!get(e, qslot, DT_F16, n, k, &q) || e[qslot + 1].present) return 0;
         w->h = q;
+    } else if (e[qslot].present && e[qslot].dtype == DT_E4B11) {
+        /* 列偏移表在下一個槽：u32[n+1]，從 0 起遞增，每列至少 k/64 個最小塊、至多 k/64 個最大塊，末項＝資料長度 */
+        const void *o;
+        if (k % 64 || !get(e, qslot, DT_E4B11, n, k, &q) || !get(e, qslot + 1, DT_U32, 1, n + 1, &o)) return 0;
+        const uint32_t *eo = o;
+        uint32_t lo = (uint32_t)(k / 64) * 19, hi = (uint32_t)(k / 64) * 129;
+        if (rd32((const uint8_t *)eo) != 0) return 0;
+        for (int i = 0; i < n; i++) {
+            uint32_t a = rd32((const uint8_t *)(eo + i)), b = rd32((const uint8_t *)(eo + i + 1));
+            if (b < a || b - a < lo || b - a > hi) return 0;
+        }
+        if (rd32((const uint8_t *)(eo + n)) != e[qslot].len) return 0;
+        w->e = q;
+        w->eo = eo;
+        w->elen = e[qslot].len;
     } else if (e[qslot].present && e[qslot].dtype == DT_F32) {
         if (!get(e, qslot, DT_F32, n, k, &q) || e[qslot + 1].present) return 0;
         w->f = q;
@@ -429,12 +448,19 @@ static int parse(qsel_model *m) {
             if (version < 3 || slot != S_LRTAB || rows != 1 || len != cols) return QSEL_EFORMAT;
         } else if (dtype == DT_Q4B16) {
             if (cols % 16 || len != elements / 2) return QSEL_EFORMAT;
+        } else if (dtype == DT_E4B11) {
+            /* 每塊 64 個值，最小 3+16 位元組（2 位）、最大 129（f16）；實際長度由列偏移表檢查 */
+            if (version < 3 || cols % 64 || elements > UINT64_MAX / 129 || len < elements / 64 * 19 || len > elements / 64 * 129 ||
+                len > 0xffffffffu)
+                return QSEL_EFORMAT;
+        } else if (dtype == DT_U32) {
+            if (version < 3 || rows != 1 || cols < 2 || len != (uint64_t)cols * 4) return QSEL_EFORMAT;
         } else {
             unsigned width = dtype == DT_F32 ? 4 : dtype == DT_I64 ? 8 : dtype == DT_F16 ? 2 : 0;
             if (dtype == DT_F16 && version < 3) return QSEL_EFORMAT; /* v3 才有的 dtype：v1、v2 檔裡出現就是壞檔 */
             if (!width || elements > UINT64_MAX / width || len != elements * width) return QSEL_EFORMAT;
         }
-        e[slot] = (entry_t){1, (int)dtype, rows, cols, m->data + off};
+        e[slot] = (entry_t){1, (int)dtype, rows, cols, m->data + off, len};
     }
     const void *p;
     int D = m->D;
@@ -473,6 +499,7 @@ static int parse(qsel_model *m) {
         if (lowrank) m->out = (q4mat){.n = m->vocab, .k = D};
         else if (!get_q4(e, S_OUT_Q, m->vocab, D, &m->out)) return QSEL_EFORMAT;
         if (version == 1 && (m->out.f || m->out.h)) return QSEL_EFORMAT;
+        if (m->out.e) return QSEL_EFORMAT; /* 輸出層（與輸入嵌入共用）只能是 f32、f16 */
     } else {
         /* 補標點：分類頭；沒有讀音嵌入與詞表輸出層 */
         if (!e[S_CLS2_W].present || e[S_CLS2_W].cols != (uint32_t)D) return QSEL_EFORMAT;
@@ -636,9 +663,55 @@ static void h2f_n(const uint16_t *src, float *dst, int n) {
 #endif
 }
 
+/* E4B11 的一列（k 個值）→ fp32。每塊 64 個值：1 位元組位寬 w；w<16：f16 尺度（2 位元組）＋ 64 個 w 位元的碼
+ * （由低位元起連續），值＝(碼−L)·尺度，L＝2^(w−1)−1；w＝16：64 個原樣的 f16。乘積在 fp32 內精確（|碼−L|≤2047、
+ * 尺度為 f16），所以任何實作的結果都逐位元相同。壞檔（位寬不合法、塊超出列、碼超過 2L、尺度非有限）不會越界讀：
+ * 那一塊一律還原成 0，其後的塊也不再解（列偏移已保證列落在檔內）。 */
+static void e4_row(const uint8_t *p, const uint8_t *end, int k, float *o) {
+    int g = 0;
+    for (; g < k / 64; g++, o += 64) {
+        if (p >= end) break;
+        int w = *p++;
+        if (w == 16) {
+            if (end - p < 128) { p = end; break; }
+            uint16_t t[64];
+            memcpy(t, p, 128); /* p 不一定對齊 */
+            h2f_n(t, o, 64);
+            p += 128;
+            continue;
+        }
+        if (w < 2 || w > 12 || end - p < 2 + 8 * w) { p = end; break; }
+        uint16_t sh;
+        memcpy(&sh, p, 2);
+        float s = h2f(sh);
+        p += 2;
+        if (!isfinite(s)) { p = end; break; }
+        const int L = (1 << (w - 1)) - 1;
+        const uint32_t mask = (1u << w) - 1;
+        uint64_t acc = 0;
+        int nb = 0, bad = 0;
+        for (int i = 0; i < 64; i++) {
+            while (nb < w) { acc |= (uint64_t)*p++ << nb; nb += 8; }
+            int c = (int)(acc & mask);
+            acc >>= w;
+            nb -= w;
+            bad |= c > 2 * L;
+            o[i] = (float)(c - L) * s;
+        }
+        if (bad) { memset(o, 0, 64 * sizeof *o); p = end; g++; o += 64; break; }
+    }
+    if (g < k / 64) memset(o, 0, (size_t)(k - g * 64) * sizeof *o);
+}
+
 /* Rows [n0, n0+nr) of w as fp32, row-major [nr][k]; with nr < NT, zero rows up to NT. */
 static void dequant(const q4mat *w, int n0, int nr, float *panel) {
     int kb = w->k / 16;
+    if (w->e) {
+        for (int r = 0; r < nr; r++)
+            e4_row(w->e + w->eo[n0 + r], w->e + w->eo[n0 + r + 1], w->k, panel + (size_t)r * w->k);
+        if (nr < NT) memset(panel + (size_t)nr * w->k, 0, (size_t)(NT - nr) * w->k * 4);
+        return;
+    }
     if (w->h) {
         h2f_n(w->h + (size_t)n0 * w->k, panel, nr * w->k);
         if (nr < NT) memset(panel + (size_t)nr * w->k, 0, (size_t)(NT - nr) * w->k * 4);
