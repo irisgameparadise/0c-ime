@@ -7,6 +7,14 @@
 
 enum { TOP=8, CACHE_LIMIT=128, TEXT_BYTES=4*ZC_SEQ_MAX };
 
+#ifdef QSEL_TEST_HOOKS
+// 測試建置專用的計數器；正式建置不編入。
+unsigned long zc_test_score_hits, zc_test_score_misses, zc_test_cert_ok, zc_test_cert_fail;
+#define TEST_COUNT(x) (++(x))
+#else
+#define TEST_COUNT(x) ((void)0)
+#endif
+
 struct zc_score_cache {
     zc_score_cache *next;
     double scores[ZC_SEQ_CANDIDATES];
@@ -113,8 +121,10 @@ static bool score(zc_ranking *r, const zc_sequence *model, const zc_seq_request 
     for (zc_score_cache *c=r->cached; c; c=c->next)
         if (c->bytes==bytes && !memcmp(c->key,key,bytes)) {
             memcpy(out,c->scores,q->count*sizeof(double));
+            TEST_COUNT(zc_test_score_hits);
             return true;
         }
+    TEST_COUNT(zc_test_score_misses);
     if (!zc_score_sequence(model,q,out)) return false;
     if (r->used==CACHE_LIMIT) clear_scores(r);
     zc_score_cache *c=malloc(sizeof(*c)+bytes);
@@ -308,7 +318,11 @@ static bool certify(zc_ranking *r, const zc_rerank_options *opt, zc_decoder *d, 
     // QSEL_CERT=first 只認首選：提示欄不認證，改用區間中點估計（可能與精確分數的結果不同）。預設 full。
     static int first_only=-1;
     if (first_only<0) { const char *e=getenv("QSEL_CERT"); first_only=e && !strcmp(e,"first"); }
-    if (!zc_cert_decide(candidates,kept,lo,hi,weight,margin,opt->hint_gap,last,state,ok,first_only,&res)) return false;
+    if (!zc_cert_decide(candidates,kept,lo,hi,weight,margin,opt->hint_gap,last,state,ok,first_only,&res)) {
+        TEST_COUNT(zc_test_cert_fail);
+        return false;
+    }
+    TEST_COUNT(zc_test_cert_ok);
     *decision=(zc_decision){res.winner,res.hint ? res.second : SIZE_MAX,0};
     if (!res.hint_exact) {
         double mid[ZC_SEQ_CANDIDATES];

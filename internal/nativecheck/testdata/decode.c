@@ -353,6 +353,9 @@ static size_t rank_score(void *host, const void *packed, size_t bytes, float *sc
 }
 
 typedef struct { zc_worker *worker; int *calls; } score_probe;
+#ifdef QSEL_TEST_HOOKS
+extern unsigned long zc_test_score_hits, zc_test_score_misses, zc_test_cert_ok, zc_test_cert_fail;
+#endif
 static int bounds_calls, bounds_distinct;
 static uint64_t bounds_seen[256];
 static size_t score_pack(void *host, const void *packed, size_t bytes, float *scores, size_t rows) {
@@ -729,6 +732,12 @@ int run_driver(int argc, char **argv) {
             puts("");
         } else if (!strcmp(line,"scored_variant")) {
             printf("%d\n",ranker.scored_variant);
+        } else if (!strcmp(line,"cache_stats")) {
+#ifdef QSEL_TEST_HOOKS
+            printf("hits=%lu misses=%lu cert_ok=%lu cert_fail=%lu\n",zc_test_score_hits,zc_test_score_misses,zc_test_cert_ok,zc_test_cert_fail);
+#else
+            puts("n/a");
+#endif
         } else if (!strcmp(line,"bounds_calls")) {
             printf("%d,%d\n",bounds_calls,bounds_distinct);
         } else if (!strcmp(line,"calls")) {
