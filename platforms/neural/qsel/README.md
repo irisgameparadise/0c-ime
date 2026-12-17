@@ -132,4 +132,4 @@ const char *qsel_strerror(int code);
 python3 -I platforms/neural/qsel/formats_repro.py --model <model.onnx> --work build/formats
 ```
 
-不給 `--e4-pack` 時用 `e4-calib/` 的輸入重跑 E4 權重包（`qsel_e4_calib.py`、`qsel_e4_quant.py`）。需要 go、C 編譯器、python3、numpy；量速與重跑 E4 另需 onnx、onnxruntime。`--steps convert,build,check,bench,size` 可只跑其中幾步。只用隨機合法請求，不含真人輸入。
+`engine` 步驟另外要 `--data`（字典資料夾）、`--requests 名稱=請求檔`，以及與該字典配對的 `--pair-dir`（放 manifest.json、vocab.json；預設取 model.onnx 旁，字典不同就必須指定）。不給 `--e4-pack` 時用 `e4-calib/` 的輸入重跑 E4 權重包（`qsel_e4_calib.py`、`qsel_e4_quant.py`）。需要 go、C 編譯器、python3、numpy；量速與重跑 E4 另需 onnx、onnxruntime。`--steps convert,build,check,bench,size` 可只跑其中幾步。只用隨機合法請求，不含真人輸入。

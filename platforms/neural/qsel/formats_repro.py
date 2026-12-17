@@ -10,8 +10,12 @@
   check    每種格式對 f32 逐題比對分數（qsel_weights_check.py：隨機合法請求、首選翻轉數、對 float64 參考的相對差）。
   bench    單執行緒量 p50／p95 與記憶體（qsel_bench）；需要 onnxruntime 先錄案例檔。--cases-file 可改用現成案例檔。
   size     五個檔的大小。
+  engine   引擎層比對：把五個檔各包成套件（model.qsel＋manifest.json＋vocab.json，後兩個取自 model.onnx 旁），建 0c-neural 與
+           decode 驅動（Linux／macOS：make；Windows：build_windows.cmd、build_native_windows.cmd），用 --requests 給的請求檔
+           （rerank 請求，一行一個 JSON）逐題算融合決策，對 f32 數「首選、第二名、提示」變動的題數，輸出 N 題中 X 題。
+           B、D 各跑精確路徑與開認證（Bcert、Dcert）兩種。不經解碼器，所以沒有 keepHabit。需要 --data（字典資料夾）。
 最後印一張彙總表。只用隨機合法請求與 repo 內的公開資料，不含真人輸入。
-需要：go、cc、python3；check／bench／重跑 E4 另需 numpy（bench 與重跑 E4 另需 onnxruntime、onnx）。
+需要：go、cc、python3、make（engine 步驟在 Windows 改用 MSVC）；check／bench／重跑 E4 另需 numpy（bench 與重跑 E4 另需 onnxruntime、onnx）。
 """
 import argparse
 import os
@@ -102,7 +106,9 @@ def check(a, res):
     base = os.path.join(a.work, 'f32.qsel')
     for name, _, _ in FORMATS[1:]:
         cmd = [sys.executable, '-I', os.path.join(HERE, 'qsel_weights_check.py'), '--lib', lib, '--base', base,
-               '--test', os.path.join(a.work, name + '.qsel'), '--cases', a.cases]
+               '--test', os.path.join(a.work, name + '.qsel'), '--cases', a.cases,
+               # qsel_reference（float64 參考）只讀 f32／f16 檔；低秩與 E4B11 檔不做這項
+               '--ref-cases', '20' if name == 'A' else '0']
         r = subprocess.run([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         print(f'--- {name}\n{r.stdout}')
         lines = [l for l in r.stdout.splitlines() if 'first-choice flips' in l]
@@ -121,6 +127,79 @@ def bench(a, res):
         res.setdefault(name, {})['bench'] = [l.strip() for l in o.splitlines() if 'p50' in l or 'p95' in l or 'open' in l][:3]
 
 
+def pkgs(a):
+    srcdir = a.pair_dir or os.path.dirname(a.model)
+    out = {}
+    for name, _, _ in FORMATS:
+        d = os.path.join(a.work, 'pkg', name)
+        os.makedirs(d, exist_ok=True)
+        shutil.copyfile(os.path.join(a.work, name + '.qsel'), os.path.join(d, 'model.qsel'))
+        for f in ('manifest.json', 'vocab.json'):
+            shutil.copyfile(os.path.join(srcdir, f), os.path.join(d, f))
+        out[name] = d
+    return out
+
+
+def build_engine(a):
+    """回傳 (worker, decode)。"""
+    b = os.path.join(a.work, 'build')
+    nat = os.path.join(a.work, 'native')
+    if os.name == 'nt':
+        run(['cmd', '/c', os.path.join(HERE, 'build_windows.cmd'), b])
+        run(['cmd', '/c', os.path.join(ROOT, 'scripts', 'build_native_windows.cmd'), nat, '', 'drivers'])
+        return os.path.join(b, '0c-neural.exe'), os.path.join(nat, 'decode.exe')
+    import hashlib
+    h = hashlib.sha256()
+    for f in ('worker.c', 'qsel.c', 'qsel.h', 'qsel_f16.h', 'qsel_e4.h', 'qsel_variant.h', 'qsel_dispatch.c', 'qsel_win.h',
+              'qsel_lowrank.c', 'qsel_lowrank.h', 'qsel_disk.c', 'qsel_disk.h'):
+        h.update(open(os.path.join(HERE, f), 'rb').read())
+    objs = [os.path.join(b, o) for o in sorted(os.listdir(b)) if o.endswith('.o')]
+    cflags = os.environ.get('CFLAGS', '-O3').split() + ['-std=c11', '-Wall', '-Wextra']
+    worker = os.path.join(b, '0c-neural')
+    run([a.cc] + cflags + ['-DQSEL_SOURCE_SHA="%s"' % h.hexdigest(), '-o', worker, os.path.join(HERE, 'worker.c')] + objs + ['-lm', '-lpthread'])
+    run(['make', '-C', ROOT, 'NATIVE_OUT=' + nat, os.path.join(nat, 'decode')])
+    return worker, os.path.join(nat, 'decode')
+
+
+def engine(a, res):
+    if not a.requests:
+        sys.exit('engine 步驟要 --requests 名稱=請求檔（可重複）')
+    if not a.data:
+        sys.exit('engine 步驟要 --data（字典資料夾，含 manifest.json）')
+    pk = pkgs(a)
+    worker, decode = build_engine(a)
+    runs = [(n, n, False) for n, _, _ in FORMATS] + [('Bcert', 'B', True), ('Dcert', 'D', True)]
+    table = {}
+    for setname, req in a.requests:
+        dumps = {}
+        for label, fmt, bounds in runs:
+            f = os.path.join(a.work, 'engine', setname, label + '.tsv')
+            os.makedirs(os.path.dirname(f), exist_ok=True)
+            env = dict(os.environ, ZUIN_TEST_NEURAL_WORKER=worker, ZC_TEST_THREADS='4', ZUIN_TEST_DEADLINE_MS='60000',
+                       ZUIN_TEST_CERTREQ_DUMP=f)
+            env.pop('ZUIN_TEST_NO_BOUNDS', None)
+            if not bounds:
+                env['ZUIN_TEST_NO_BOUNDS'] = '1'  # 只要有設這個變數就關認證（值不看），所以開認證時不能設
+            stdin = ('rankpack\t%s\t\ncertreq\t%s\t\n' % (pk[fmt], req)).encode()
+            r = subprocess.run([decode, '--data', a.data], input=stdin, capture_output=True, env=env)
+            line = [l for l in r.stdout.decode('utf-8', 'replace').splitlines() if l.startswith('certreq')]
+            print(setname, label, r.returncode, line, flush=True)
+            if r.returncode:
+                sys.exit('decode 失敗：%s %s' % (setname, label))
+            dumps[label] = [l.rstrip('\n').split('\t') for l in open(f, encoding='utf-8')]
+        base = dumps['f32']
+        for label, _, _ in runs[1:]:
+            cur = dumps[label]
+            n = min(len(base), len(cur))
+            cnt = [sum(base[i][c] != cur[i][c] for i in range(n)) for c in (1, 2, 3)]
+            anyc = sum(base[i][1:4] != cur[i][1:4] for i in range(n))
+            table[(setname, label)] = (n, cnt, anyc)
+    print('\n== 引擎層比對（對 f32；N 題中 X 題；無 keepHabit）==')
+    for (setname, label), (n, cnt, anyc) in table.items():
+        print(f'{setname} {label}: 首選 {n} 題中 {cnt[0]} 題；第二名 {cnt[1]} 題；提示 {cnt[2]} 題；三者任一 {anyc} 題')
+    res['engine'] = table
+
+
 def size(a, res):
     for name, _, _ in FORMATS:
         res.setdefault(name, {})['size'] = os.path.getsize(os.path.join(a.work, name + '.qsel'))
@@ -131,12 +210,16 @@ def main():
     ap.add_argument('--model', required=True, help='model.onnx（旁邊要有 model.onnx.data）')
     ap.add_argument('--work', default=os.path.join(ROOT, 'build', 'formats'), help='輸出資料夾')
     ap.add_argument('--e4-pack', help='現成的 E4 權重包；不給就用 e4-calib 重跑')
-    ap.add_argument('--steps', default='convert,build,check,bench,size')
+    ap.add_argument('--steps', default='convert,build,check,bench,size')  # engine 要另外選
     ap.add_argument('--cases', default='300', help='check／bench 的隨機請求數')
     ap.add_argument('--cases-file', help='bench 用的現成案例檔（qsel_bench cases.bin）')
     ap.add_argument('--rounds', default='3')
+    ap.add_argument('--pair-dir', help='engine 步驟：放 manifest.json、vocab.json 的資料夾（要與 --data 的字典配對，例如 models/upstream/select）；預設在 model.onnx 旁')
+    ap.add_argument('--data', help='engine 步驟：字典資料夾（含 manifest.json）')
+    ap.add_argument('--requests', action='append', default=[], metavar='名稱=請求檔', help='engine 步驟：rerank 請求檔，可重複')
     ap.add_argument('--cc', default=os.environ.get('CC', 'cc'))
     a = ap.parse_args()
+    a.requests = [(x.split('=', 1)[0], os.path.abspath(x.split('=', 1)[1])) for x in a.requests]
     a.model = os.path.abspath(a.model)
     a.work = os.path.abspath(a.work)
     os.makedirs(a.work, exist_ok=True)
@@ -152,6 +235,8 @@ def main():
         bench(a, res)
     if 'size' in steps:
         size(a, res)
+    if 'engine' in steps:
+        engine(a, res)
     print('\n== 彙總 ==')
     for name, _, desc in FORMATS:
         r = res.get(name, {})
