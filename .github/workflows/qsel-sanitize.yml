@@ -1,0 +1,36 @@
+# qsel under AddressSanitizer and UndefinedBehaviorSanitizer on x86-64 and arm64 (the arm64 runner runs the NEON paths),
+# then the protocol and model-file fuzz of 0c-neural (qsel_fuzz.py) for a fixed time.
+name: qsel sanitizers
+
+on:
+  pull_request:
+    paths:
+      - platforms/neural/qsel/**
+      - .github/workflows/qsel-sanitize.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qsel-sanitize-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sanitize:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the C toolchain and NumPy
+        run: sudo apt-get update && sudo apt-get install -y build-essential python3-numpy
+      - name: qsel tests under ASan and UBSan
+        run: make -C platforms/neural/qsel test-asan
+      - name: Protocol and model-file fuzz
+        run: make -C platforms/neural/qsel fuzz FUZZ_SECONDS=300

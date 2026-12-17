@@ -31,7 +31,7 @@ import qsel_test  # noqa: E402
 from qsel_parity import pack, random_inputs  # noqa: E402
 
 EINPUT = 3
-ENV = dict(os.environ, ASAN_OPTIONS='detect_leaks=1:halt_on_error=1',
+ENV = dict(os.environ, ASAN_OPTIONS='detect_leaks=%d:halt_on_error=1' % (sys.platform != 'win32'),  # Windows 的 ASan 沒有 leak 偵測
            UBSAN_OPTIONS='print_stacktrace=1:halt_on_error=1')
 
 
@@ -91,7 +91,7 @@ def protocol(a, model, deadline, rng):
         p = start(a.worker, model, threads, prefix)
         for i in range(400):
             r = rng.random()
-            op = 1
+            op = 1 if rng.random() < 0.5 else 3  # 動作 3（區間）與動作 1 同一種請求體
             x, _ = random_inputs(rng, vocab=qsel_test.CFG['vocab'], n_bases=qsel_test.CFG['n_bases'], max_syllables=12)
             body = pack(x)
             if r < 0.35:
@@ -101,7 +101,7 @@ def protocol(a, model, deadline, rng):
             elif r < 0.95:
                 what, body = 'random', rng.integers(0, 256, int(rng.integers(0, 600)), dtype=np.uint8).tobytes()
             else:
-                what, op = 'wrong action', int(rng.choice([0, 2, 3, 255]))
+                what, op = 'wrong action', int(rng.choice([0, 2, 4, 255]))
             payload = struct.pack('<IB', i, op) + body
             try:
                 p.stdin.write(struct.pack('<I', len(payload)) + payload)
@@ -197,12 +197,13 @@ def main():
     ap.add_argument('--seconds', type=float, default=40)
     ap.add_argument('--seed', type=int, default=1)
     ap.add_argument('--out', default='.', help='directory for the input of a failure')
+    ap.add_argument('--fmt', default='q4', choices=['q4', 'f16', 'f32'], help='weight format of the small model')
     a = ap.parse_args()
     rng = np.random.default_rng(a.seed)
     start_t = time.time()
     with tempfile.TemporaryDirectory() as tmp:
         model = os.path.join(tmp, 'tiny.qsel')
-        qsel_test.build(model)
+        qsel_test.build(model, fmt=a.fmt)
         ok = protocol(a, model, start_t + a.seconds * 0.7, rng)
         ok = ok and model_files(a, model, tmp, start_t + a.seconds, rng)
     sys.exit(0 if ok else 1)
