@@ -1,0 +1,31 @@
+# Native ARM correctness for qsel. ubuntu-24.04-arm is a hardware runner, not qemu.
+# Scores and bit patterns only: do not add benchmarks or timing steps.
+# If this job fails or the runner never starts, the pull request must say: NEON 未實機驗證
+name: qsel ARM
+
+on:
+  pull_request:
+    paths:
+      - platforms/neural/qsel/**
+      - .github/workflows/qsel-arm.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qsel-arm-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qsel:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the C toolchain and NumPy
+        run: sudo apt-get update && sudo apt-get install -y build-essential python3-numpy
+      - name: qsel tests and binary16 bit reference
+        run: make -C platforms/neural/qsel test
