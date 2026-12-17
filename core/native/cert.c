@@ -23,7 +23,7 @@ void zc_cert_states(size_t count, const double *lo, const double *hi, double wei
 
 bool zc_cert_decide(const zc_seq_candidate *rows, size_t count, const double *lo, const double *hi,
                     double weight, double margin, double hint_gap, bool last,
-                    const zc_cert_state *state, const bool *supported, zc_cert_result *out) {
+                    const zc_cert_state *state, const bool *supported, bool winner_only, zc_cert_result *out) {
     if (!rows || !count || count>ZC_SEQ_CANDIDATES || !lo || !hi || !state || !out ||
         !isfinite(weight) || weight<=0 || !isfinite(margin) || margin<0) return false;
     double f_lo[ZC_SEQ_CANDIDATES], f_hi[ZC_SEQ_CANDIDATES];
@@ -52,6 +52,7 @@ bool zc_cert_decide(const zc_seq_candidate *rows, size_t count, const double *lo
     out->winner=w;
     out->hint=false;
     out->second=SIZE_MAX;
+    out->hint_exact=true;
     if (!last || !(hint_gap>0)) return true;
     // 沒有其他可能活著的候選：沒有 second。
     double top=-INFINITY;
@@ -74,7 +75,8 @@ bool zc_cert_decide(const zc_seq_candidate *rows, size_t count, const double *lo
             return true;
         }
         if (dn2(f_lo[w]-f_hi[m])>=hint_gap) return true;
-        return false;
+        break;
     }
+    if (winner_only) { out->hint_exact=false; return true; }
     return false;
 }

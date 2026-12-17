@@ -12,6 +12,7 @@ typedef struct {
     size_t winner;
     bool hint;      // 是否留下提示
     size_t second;  // hint 為真時的提示列
+    bool hint_exact; // 假表示只認首選：提示欄沒有被認證，由呼叫端估計
 } zc_cert_result;
 
 // blocked_lo：分數對否決恆不成立時的結果；blocked_hi：恆成立時的結果。
@@ -20,5 +21,5 @@ void zc_cert_states(size_t count, const double *lo, const double *hi, double wei
                     const bool *blocked_lo, const bool *blocked_hi, zc_cert_state *state);
 bool zc_cert_decide(const zc_seq_candidate *rows, size_t count, const double *lo, const double *hi,
                     double weight, double margin, double hint_gap, bool last,
-                    const zc_cert_state *state, const bool *supported, zc_cert_result *out);
+                    const zc_cert_state *state, const bool *supported, bool winner_only, zc_cert_result *out);
 #endif

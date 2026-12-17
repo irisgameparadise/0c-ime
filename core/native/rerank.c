@@ -2,6 +2,7 @@
 #include "repeat.h"
 #include "tokens.h"
 #include "cert.h"
+#include <stdlib.h>
 #include <math.h>
 
 enum { TOP=8, CACHE_LIMIT=128, TEXT_BYTES=4*ZC_SEQ_MAX };
@@ -304,8 +305,21 @@ static bool certify(zc_ranking *r, const zc_rerank_options *opt, zc_decoder *d, 
     bool ok[ZC_SEQ_CANDIDATES];
     for (size_t i=0; i<kept; ++i) ok[i]=supported(rows+i,false);
     zc_cert_result res;
-    if (!zc_cert_decide(candidates,kept,lo,hi,weight,margin,opt->hint_gap,last,state,ok,&res)) return false;
+    // QSEL_CERT=first 只認首選：提示欄不認證，改用區間中點估計（可能與精確分數的結果不同）。預設 full。
+    static int first_only=-1;
+    if (first_only<0) { const char *e=getenv("QSEL_CERT"); first_only=e && !strcmp(e,"first"); }
+    if (!zc_cert_decide(candidates,kept,lo,hi,weight,margin,opt->hint_gap,last,state,ok,first_only,&res)) return false;
     *decision=(zc_decision){res.winner,res.hint ? res.second : SIZE_MAX,0};
+    if (!res.hint_exact) {
+        double mid[ZC_SEQ_CANDIDATES];
+        bool dead[ZC_SEQ_CANDIDATES]={0};
+        for (size_t i=0; i<kept; ++i) mid[i]=lo[i]/2+hi[i]/2;
+        for (size_t i=1; i<kept; ++i)
+            dead[i]=state[i]==ZC_CERT_DEAD || (state[i]==ZC_CERT_UNKNOWN && weight*(mid[i]-mid[0])<=10);
+        zc_decision est=zc_decide(candidates,kept,mid,weight,margin,dead);
+        decision->second=est.second;
+        decision->gap=est.gap;
+    }
     return true;
 }
 

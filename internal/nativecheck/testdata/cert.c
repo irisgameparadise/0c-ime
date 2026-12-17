@@ -30,7 +30,7 @@ int main(void) {
         zc_cert_states(count,lo,hi,weight,blo,bhi,st);
         zc_cert_result res;
         ++total;
-        if (!zc_cert_decide(rows,count,lo,hi,weight,margin,gap,last,st,sup,&res)) continue;
+        if (!zc_cert_decide(rows,count,lo,hi,weight,margin,gap,last,st,sup,false,&res)) continue;
         ++certified;
         hints+=res.hint;
         for (int t=0; t<40; ++t) {
@@ -52,6 +52,31 @@ int main(void) {
         }
     }
     printf("cert: %ld/%ld certified, %ld with hint\n",certified,total,hints);
+    // 只認首選：winner 仍須與精確分數相同（提示欄不保證）。
+    long first=0;
+    srand(11);
+    for (int iter=0; iter<100000; ++iter) {
+        size_t count=2+rand()%4;
+        zc_seq_candidate rows[ZC_SEQ_CANDIDATES]={0};
+        double lo[ZC_SEQ_CANDIDATES], hi[ZC_SEQ_CANDIDATES];
+        bool bl0[ZC_SEQ_CANDIDATES]={0}, sup[ZC_SEQ_CANDIDATES];
+        for (size_t i=0; i<count; ++i) {
+            rows[i].path.score=rnd()*4;
+            double c=-rnd()*5, w=rnd()*0.4;
+            lo[i]=c-w; hi[i]=c+w; sup[i]=true;
+        }
+        zc_cert_state st[ZC_SEQ_CANDIDATES];
+        zc_cert_states(count,lo,hi,1,bl0,bl0,st);
+        zc_cert_result res;
+        if (!zc_cert_decide(rows,count,lo,hi,1,0.3,1,true,st,sup,true,&res)) continue;
+        ++first;
+        for (int t=0; t<20; ++t) {
+            double s[ZC_SEQ_CANDIDATES];
+            for (size_t i=0; i<count; ++i) s[i]=lo[i]+rnd()*(hi[i]-lo[i]);
+            assert(zc_decide(rows,count,s,1,0.3,NULL).winner==res.winner);
+        }
+    }
+    printf("cert first-only: %ld certified\n",first);
     assert(certified>total/20);
     return 0;
 }
