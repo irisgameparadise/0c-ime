@@ -60,7 +60,7 @@ func Check(path string, kind int, sourceSHA string, full bool) (Header, error) {
 			return h, fmt.Errorf("%s: %w", path, err)
 		}
 		flags := binary.LittleEndian.Uint32(fl[:])
-		if flags&^flagColdTail != 0 {
+		if flags&^(flagColdTail|flagLowRank) != 0 {
 			return h, fmt.Errorf("%s has unknown flags", path)
 		}
 		h.ColdTail = flags&flagColdTail != 0

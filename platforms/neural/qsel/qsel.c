@@ -84,6 +84,7 @@
 #define S_LRTAB 528
 #define S_COLD 529
 #define FLAG_COLD_TAIL 1u /* offset 420：資料段（與 SHA）之後有冷尾段 */
+#define FLAG_LOWRANK 2u   /* offset 420：低秩檔（槽 528 有 LRTAB），與槽 528 是否存在必須一致 */
 
 enum { DT_F32 = 1, DT_Q4B16 = 2, DT_I64 = 3, DT_F16 = 4, DT_LRTAB = 7, DT_COLD = 8 };
 enum {
@@ -357,7 +358,7 @@ static int parse(qsel_model *m) {
     if (m->kind != QSEL_SELECT && m->kind != QSEL_PUNCT) return QSEL_EFORMAT;
     /* offset 420：v3 的旗標。目前沒有定義任何位元；v1、v2 這 4 bytes 本來就是保留的 0。 */
     uint32_t flags = rd32(h + 420);
-    if ((flags & ~FLAG_COLD_TAIL) || (flags && version < 3) || (flags && m->dmap)) return QSEL_EFORMAT;
+    if ((flags & ~(FLAG_COLD_TAIL | FLAG_LOWRANK)) || (flags && version < 3) || (flags && m->dmap)) return QSEL_EFORMAT;
     uint32_t hbytes = rd32(h + 12);
     if (hbytes < HDR_FIXED || hbytes > m->map_len) return QSEL_EFORMAT;
     /* Bound the CRC scratch allocation by the format, even for large mapped files. */
@@ -443,6 +444,7 @@ static int parse(qsel_model *m) {
     NEED(S_HEAD_DENSE, DT_F32, D, D, m->head_dense);
     NEED(S_HEAD_NORM, DT_F32, 1, D, m->head_norm);
     int lowrank = e[S_LRTAB].present;
+    if (lowrank != !!(flags & FLAG_LOWRANK)) return QSEL_EFORMAT;
     if (lowrank) {
         /* 輸入嵌入與輸出層都從低秩表取：槽 4、10 不能同時存在；COLD 有沒有取決於有沒有冷列（qsel_lr_open 核對） */
         if (!select || e[S_DEC_EMB].present || e[S_OUT_Q].present || e[S_OUT_Q + 1].present || (e[S_COLD].present && !cold_len) ||

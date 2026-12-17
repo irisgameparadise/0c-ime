@@ -73,7 +73,7 @@ bool zc_package_verify(zc_worker_config *cfg) {
         }
         bool tail=flags&1;
         uint64_t offset=little(h+24,8), length=little(h+32,8);
-        ok=ok && !(flags&~1u) && offset>=sizeof(h) && offset<size && (tail ? length<=size-offset : length==size-offset) &&
+        ok=ok && !(flags&~3u) && offset>=sizeof(h) && offset<size && (tail ? length<=size-offset : length==size-offset) &&
             seek_data(f,offset) && zc_sha256_file(f,length,cfg->data_sha) &&
             !memcmp(cfg->data_sha,h+40,32) && (tail || fgetc(f)==EOF) && !ferror(f);
         if (ok) cfg->verify_model=false;

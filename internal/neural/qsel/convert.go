@@ -34,6 +34,7 @@ const (
 	versionNewDtype = 3
 	hdrFixed        = 424
 	flagColdTail    = 1 // offset 420 的旗標 bit0：資料段之後有冷尾段（低秩的 COLD）
+	flagLowRank     = 2 // bit1：低秩檔（槽 528 有 LRTAB）
 	hdrEntry        = 32
 	dataAlign       = 65536 // 資料段在檔案裡的位置
 	tensorAlign     = 4096  // 每個張量在資料段裡的對齊（頁）
@@ -827,9 +828,14 @@ func ConvertWith(model []byte, w io.WriteSeeker, opt Options) (info Info, err er
 	le.PutUint32(h[20:], uint32(cfg.kind))
 	le.PutUint64(h[24:], dataAlign)
 	le.PutUint64(h[32:], uint64(hotLen))
+	var flags uint32
 	if hasCold {
-		le.PutUint32(h[420:], flagColdTail)
+		flags |= flagColdTail
 	}
+	if c.lowrank {
+		flags |= flagLowRank
+	}
+	le.PutUint32(h[420:], flags)
 	copy(h[40:], dataSHA)
 	copy(h[72:], srcSHA[:])
 	for i, v := range []int{cfg.hidden, cfg.layers, cfg.heads, cfg.headDim, cfg.inter, cfg.vocab, cfg.nBases, cfg.nTones,
