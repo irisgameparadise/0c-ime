@@ -11,6 +11,9 @@
 #include "session_internal.h"
 #include "tokens.h"
 #include "cert.h"
+#ifdef _WIN32
+typedef long long ssize_t;
+#endif
 #include "package.h"
 #include "user_file.h"
 #include <assert.h>
@@ -457,6 +460,14 @@ static void certreq(const char *path, const zc_rerank_options *opt) {
         zc_decision d=zc_decide(rows,q.count,ex,weight,margin,NULL);
         bool ehint=opt->hint_gap>0 && d.second!=SIZE_MAX && d.gap<opt->hint_gap;
         if (ehint) for (size_t j=0; j<rows[d.second].path.count; ++j) if (segments[d.second][j].entry.correction || segments[d.second][j].partial) ehint=false;
+#ifdef QSEL_TEST_HOOKS
+        if (getenv("ZUIN_TEST_CERTREQ_DUMP")) {
+            // 每題一行：行序、首選、第二名、提示、融合差（精確評分；沒有 veto／keepHabit，見 certreq 的說明）。
+            static FILE *dump;
+            if (!dump) dump=fopen(getenv("ZUIN_TEST_CERTREQ_DUMP"),"wb");
+            if (dump) fprintf(dump,"%ld\t%zu\t%zd\t%d\t%.17g\n",n,d.winner,d.second==SIZE_MAX ? (ssize_t)-1 : (ssize_t)d.second,(int)ehint,d.gap);
+        }
+#endif
         if (certified) {
             zc_decision c={res.winner,res.hint ? res.second : SIZE_MAX,0};
             if (!res.hint_exact) {
