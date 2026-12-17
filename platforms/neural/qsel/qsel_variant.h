@@ -21,4 +21,5 @@
 #define qsel_set_prefix_cache QSEL_V(set_prefix_cache)
 #define qsel_prefix_info QSEL_V(prefix_info)
 #define qsel_strerror QSEL_V(strerror)
+#define qsel_cert_selfcheck_for_test QSEL_V(cert_selfcheck_for_test) /* test hooks only; one copy per variant */
 #endif

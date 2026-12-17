@@ -80,7 +80,13 @@ $(BUILD)/qsel_disk_test: qsel_disk_test.c qsel_disk.c qsel_disk.h
 $(BUILD)/qsel_lowrank_test: qsel_lowrank_test.c qsel_lowrank.c qsel_lowrank.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -UNDEBUG -o $@ qsel_lowrank_test.c -lm
-lowrank-test: $(BUILD)/qsel_lowrank_test
+# Start-up check of the libm bounds used for certification: passes at the real tolerances, must fail at 1/1000 of them
+$(BUILD)/qsel_cert_selfcheck_test: qsel_cert_selfcheck_test.c qsel.c qsel_lowrank.c qsel_disk.c $(SRC)
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DQSEL_TEST_HOOKS -UNDEBUG -o $@ qsel_cert_selfcheck_test.c qsel.c qsel_lowrank.c qsel_disk.c $(LDLIBS)
+
+lowrank-test: $(BUILD)/qsel_lowrank_test $(BUILD)/qsel_cert_selfcheck_test
+	$(BUILD)/qsel_cert_selfcheck_test
 	rm -rf $(BUILD)/lr_fixture && mkdir -p $(BUILD)/lr_fixture
 	cd ../../.. && QSEL_LR_FIXTURE=$(abspath $(BUILD))/lr_fixture go test ./internal/neural/qsel -run LowRankFixture -count=1
 	$(BUILD)/qsel_lowrank_test $(BUILD)/lr_fixture

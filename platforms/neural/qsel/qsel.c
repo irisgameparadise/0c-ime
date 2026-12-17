@@ -1584,36 +1584,115 @@ static void rope(float *x, int L, int D, int hd, const float *cs, const float *s
 #endif
 #endif
 
-/* exp 與 log 的簽名：固定 4096 個輸入上，這份建置的向量 exp（有的話）、expf、logf 的輸出位元。 */
+/* 向量 exp（vexp8／vexpq）的簽名：固定 4096 個輸入上這份建置自己的 exp 的輸出位元，用來確認「量過的就是這份程式」
+ * （編譯器換了或旗標不同會變）。libm 的 expf／logf 不進簽名：簽名分不出不同的 libm，它們改由 cert_selfcheck 驗界。
+ * 沒有向量 exp 的建置（base、一般 C）沒有東西可簽，回常數。 */
 static uint64_t cert_signature(void) {
     uint64_t hsh = 1469598103934665603ull;
+#if QSEL_AVX2 || QSEL_NEON
     float in[8], out[8];
-    (void)in;
     for (int i = 0; i < 4096; i++) {
         uint32_t u = (uint32_t)i * 2654435761u;
         float d = -87.0f * ((float)(u >> 8) / 16777216.0f);
-        float sv = 0.99f + 28000.0f * ((float)((u * 40503u) >> 8) / 16777216.0f);
+        uint32_t b;
         for (int l = 0; l < 8; l++) in[l] = d;
 #if QSEL_AVX2
         _mm256_storeu_ps(out, vexp8(_mm256_loadu_ps(in)));
-#elif QSEL_NEON
-        vst1q_f32(out, vexpq(vld1q_f32(in)));
 #else
-        out[0] = 0;
+        vst1q_f32(out, vexpq(vld1q_f32(in)));
 #endif
-        float e = expf(d), lg = logf(sv);
-        uint32_t b[3];
-        memcpy(&b[0], &out[0], 4), memcpy(&b[1], &e, 4), memcpy(&b[2], &lg, 4);
-        for (int k = 0; k < 3; k++) hsh = (hsh ^ b[k]) * 1099511628211ull;
+        memcpy(&b, &out[0], 4);
+        hsh = (hsh ^ b) * 1099511628211ull;
     }
+#endif
     return hsh;
 }
 
-static const qsel_cert_entry *cert_lookup(void) {
+/* libm 的 1 ulp 界（認證用的常數，不是量出來的）：expf 在 [-87.3, 0] 的相對誤差 ≤ 2^-23；logf 的結果在 [8, 16) 時
+ * 1 ulp ＝ 2^-20，所以絕對誤差 ≤ 2^-20，前提是 ln(1.01·詞彙數) < 16（bounds_stage 檢查）。 */
+#define CERT_THETA_EXPF 1.1920928955078125e-07
+#define CERT_E_LOGF 9.5367431640625e-07
+
+/* 啟動時一次：固定樣本上驗 libm 的 expf、logf（以及向量 exp）不超過上面的界；超過就不認證（精確路徑照常）。
+ * scale 只給測試縮小容許值，正式呼叫是 1。 */
+static int cert_selfcheck(double scale, double th_vec) {
+    for (int i = 0; i <= 4096; i++) {
+        double d = -87.3 * (double)i / 4096.0;
+        float df = (float)d;
+        double ex = exp((double)df);
+        if (fabs((double)expf(df) - ex) / ex > CERT_THETA_EXPF * scale) return 0;
+#if QSEL_AVX2 || QSEL_NEON
+        {
+            float in[8], out[8];
+            for (int l = 0; l < 8; l++) in[l] = df;
+#if QSEL_AVX2
+            _mm256_storeu_ps(out, vexp8(_mm256_loadu_ps(in)));
+#else
+            vst1q_f32(out, vexpq(vld1q_f32(in)));
+#endif
+            if (fabs((double)out[0] - ex) / ex > th_vec * scale) return 0;
+        }
+#endif
+    }
+    (void)th_vec;
+    /* logf：兩端、2 的冪及其前後一個浮點數、再加一段均勻的點（到 ln x < 16 為止） */
+    float xs[600];
+    int nx = 0;
+    xs[nx++] = 0.99f, xs[nx++] = 1.0f, xs[nx++] = 1.01f;
+    for (int k = 0; k <= 22; k++) {
+        float x = ldexpf(1.0f, k);
+        xs[nx++] = x, xs[nx++] = nextafterf(x, 0.0f), xs[nx++] = nextafterf(x, INFINITY);
+        xs[nx++] = x * 1.5f;
+    }
+    for (int i = 1; i <= 400; i++) xs[nx++] = 1.0f + 8.8e6f * (float)i / 400.0f;
+    for (int i = 0; i < nx; i++)
+        if (fabs((double)logf(xs[i]) - log((double)xs[i])) > CERT_E_LOGF * scale) return 0;
+    return 1;
+}
+
+static qsel_cert_entry cert_cur;
+static int cert_ok;
+static atomic_int cert_state; /* 0 還沒做、1 有人在做、2 做完 */
+
+static void cert_init(void) {
+    double scale = 1;
+#ifdef QSEL_TEST_HOOKS
+    if (getenv("QSEL_CERT_SELFCHECK_SCALE")) scale = atof(getenv("QSEL_CERT_SELFCHECK_SCALE"));
+#endif
+    double th_vec = 0;
+#if QSEL_AVX2 || QSEL_NEON
     uint64_t sig = cert_signature();
+    const qsel_cert_entry *hit = NULL;
     for (size_t i = 0; i < sizeof qsel_cert_table / sizeof *qsel_cert_table; i++)
-        if (qsel_cert_table[i].signature == sig && !strcmp(qsel_cert_table[i].variant, QSEL_VARIANT_NAME)) return &qsel_cert_table[i];
-    return NULL;
+        if (qsel_cert_table[i].signature == sig && !strcmp(qsel_cert_table[i].variant, QSEL_VARIANT_NAME)) hit = &qsel_cert_table[i];
+    if (!hit) return; /* 向量 exp 的這份建置沒有量過：不認證 */
+    th_vec = hit->theta_exp;
+#else
+    (void)cert_signature; /* qsel_cert_consts.c 用它；沒有向量 exp 的建置不查表 */
+#endif
+    if (!cert_selfcheck(scale, th_vec)) return;
+    cert_cur.variant = QSEL_VARIANT_NAME;
+    cert_cur.theta_exp = th_vec > CERT_THETA_EXPF ? th_vec : CERT_THETA_EXPF; /* 向量 exp 與 libm 尾段（expf）都要蓋住 */
+    cert_cur.theta_expf = CERT_THETA_EXPF;
+    cert_cur.e_logf = CERT_E_LOGF;
+    cert_ok = 1;
+}
+
+#ifdef QSEL_TEST_HOOKS
+int qsel_cert_selfcheck_for_test(double scale) { return cert_selfcheck(scale, 8.399328e-08); }
+#endif
+
+static const qsel_cert_entry *cert_lookup(void) {
+    if (atomic_load(&cert_state) != 2) {
+        int zero = 0;
+        if (atomic_compare_exchange_strong(&cert_state, &zero, 1)) {
+            cert_init();
+            atomic_store(&cert_state, 2);
+        } else {
+            while (atomic_load(&cert_state) != 2) {} /* 另一個執行緒正在做，只需幾毫秒 */
+        }
+    }
+    return cert_ok ? &cert_cur : NULL;
 }
 
 #define BUF 5.9604644775390625e-08 /* u_f */
@@ -1711,6 +1790,7 @@ static int bounds_stage(qsel_model *m, const qsel_inputs *in, const float *v, co
     for (int r = 0; r < R; r++) lo[r] = -INFINITY, hi[r] = INFINITY;
     const qsel_cert_entry *ce = cert_lookup();
     if (!ce) return QSEL_OK; /* 這份建置沒有量過 exp／log：不認證 */
+    if (!(log(1.01 * (double)m->vocab) < 16)) return QSEL_OK; /* e_logf 的 1 ulp 界只在 ln(1.01·詞彙數) < 16 時成立 */
     qsel_lr_ctx *ctx = malloc((size_t)P * sizeof *ctx);
     double *eh = malloc((size_t)P * sizeof *eh);
     size_t stride = (size_t)2 * P * VCHUNK + (size_t)P * NT + (size_t)NT * D;
