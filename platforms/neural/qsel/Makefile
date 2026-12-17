@@ -1,6 +1,7 @@
 # qsel: the selection model without onnxruntime (README.md); 桌面另跑 fp32 選字與補標點。
 #
-#   make test                      size arithmetic (qsel_sizes_test.c), then library + tests on a random small model (numpy)
+#   make test                      size arithmetic (qsel_sizes_test.c), binary16 decode vs qsel_f16_ref.py, then library + tests on a random small model (numpy)
+#   make test-f16                  binary16 → binary32 only (plain C, plus F16C on x86-64). The NEON body is not run here.
 #   make test-asan                 the same tests on a build with AddressSanitizer＋UndefinedBehaviorSanitizer (Linux, gcc/clang)
 #   make fuzz [FUZZ_SECONDS=40]    sanitizer-built 0c-neural against mutated requests and damaged model files (qsel_fuzz.py)
 #   make bench                     qsel_bench for this machine
@@ -31,7 +32,7 @@ else
 QSEL_OBJS = $(BUILD)/qsel.o $(BUILD)/qsel_lowrank.o $(BUILD)/qsel_disk.o
 endif
 
-.PHONY: all test test-asan fuzz bench android parity clean lowrank-test
+.PHONY: all test test-f16 test-asan fuzz bench android parity clean lowrank-test
 all: $(BUILD)/libqsel.so $(BUILD)/qsel_bench $(BUILD)/0c-neural
 
 $(BUILD)/qsel.o: $(SRC)
@@ -87,7 +88,22 @@ lowrank-test: $(BUILD)/qsel_lowrank_test
 $(BUILD)/qsel_bench: qsel_bench.c $(QSEL_OBJS)
 	$(CC) $(CFLAGS) -o $@ qsel_bench.c $(QSEL_OBJS) $(LDLIBS)
 
-test: $(BUILD)/libqsel.so $(BUILD)/qsel_sizes_test $(BUILD)/qsel_disk_test
+$(BUILD)/qsel_f16_test: qsel_f16_test.c qsel_f16.c qsel_f16.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ qsel_f16_test.c qsel_f16.c
+ifneq ($(filter x86_64-%,$(ARCH)),)
+$(BUILD)/qsel_f16_f16c_test: qsel_f16_f16c_test.c qsel_f16.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -mavx2 -mf16c -o $@ qsel_f16_f16c_test.c
+F16C_CHECK = --f16c $(BUILD)/qsel_f16_f16c_test
+else
+F16C_CHECK =
+endif
+
+test-f16: $(BUILD)/qsel_f16_test $(if $(filter x86_64-%,$(ARCH)),$(BUILD)/qsel_f16_f16c_test)
+	$(PY) -I qsel_f16_ref.py --exe $(BUILD)/qsel_f16_test --dump $(BUILD)/f16-bits.bin $(F16C_CHECK)
+
+test: $(BUILD)/libqsel.so $(BUILD)/qsel_sizes_test $(BUILD)/qsel_disk_test test-f16
 	$(BUILD)/qsel_sizes_test
 	rm -rf $(BUILD)/disk_fake && mkdir -p $(BUILD)/disk_fake && $(BUILD)/qsel_disk_test $(BUILD)/disk_fake
 	$(PY) -I qsel_test.py --lib $(BUILD)/libqsel.so
