@@ -11,6 +11,7 @@ import hashlib
 import os
 import struct
 import sys
+import subprocess
 import tempfile
 import zlib
 
@@ -27,13 +28,26 @@ CFG = dict(hidden=128, layers=2, heads=2, head_dim=64, inter=128, vocab=301, n_b
            block=16, reading_type=1, eps=float(np.float32(1e-5)), attn_scale=0.125)
 
 
+def dequant(q, sc, bits, fp):
+    """What the quantizer inputs stand for: code * f16 scale, or the f16 values (width 16). Independent of the decoder."""
+    out = np.zeros(q.shape, np.float32)
+    for r in range(q.shape[0]):
+        for g in range(len(bits[r])):
+            sl = slice(g * 64, (g + 1) * 64)
+            if int(bits[r][g]) == 16:
+                out[r, sl] = np.asarray(fp[r][sl], np.float16).astype(np.float32)
+            else:
+                out[r, sl] = q[r, sl].astype(np.float32) * np.float32(np.asarray(sc[r][g], np.float16))
+    return out
+
+
 def build(path, twin=False, seed=3):
-    """twin＝False：E4B11 檔；True：數值相同的 f32 檔。回傳各 E4 矩陣解碼後的值（供對照）。"""
+    """twin＝False：E4B11 檔；True：數值相同的 f32 檔。回傳 {slot: 各 E4 矩陣應有的值}，由碼與尺度直接算出，不經解碼器。"""
     rng = np.random.default_rng(seed)
     D, I, V = CFG['hidden'], CFG['inter'], CFG['vocab']
     out_ids = np.concatenate([[4, 6], np.arange(8, V)]).astype(np.int64)
     cfg = dict(CFG, n_out=len(out_ids), inv_freq=(10000.0 ** (-np.arange(0, 64, 2) / 64)).astype(np.float32))
-    blobs = []
+    blobs, expected = [], {}
 
     def f32(slot, a):
         a = np.ascontiguousarray(a, np.float32)
@@ -42,8 +56,9 @@ def build(path, twin=False, seed=3):
     def lin(slot, n, k, scale):
         q, sc, bits, fp = e4.random_matrix(rng, n, k, scale)
         data, off = e4.encode(q, sc, bits, fp)
+        expected[slot] = dequant(q, sc, bits, fp)  # from the codes and scales, not from the decoder under test
         if twin:
-            f32(slot, e4.decode(data, off, k))
+            f32(slot, expected[slot])
         else:
             blobs.append((slot, DT_E4B11, n, k, data))
             blobs.append((slot + 1, DT_U32, 1, n + 1, off.tobytes()))
@@ -83,12 +98,133 @@ def build(path, twin=False, seed=3):
     h = conv.header(cfg, table, conv.DATA_ALIGN, len(data), hashlib.sha256(data).digest(), b'\0' * 32, version=3)
     with open(path, 'wb') as f:
         f.write(h + b'\0' * (conv.DATA_ALIGN - len(h)) + data)
+    return expected
+
+
+def roundtrip_tests(check):
+    """encode -> decode gives back exactly the values the codes and scales stand for, bit for bit."""
+    for seed in (1, 2, 3):
+        rng = np.random.default_rng(seed)
+        for n, k in ((5, 64), (7, 192), (3, 512)):
+            q, sc, bits, fp = e4.random_matrix(rng, n, k, 0.6 / np.sqrt(k))
+            data, off = e4.encode(q, sc, bits, fp)
+            got = e4.decode(data, off, k)
+            want = dequant(q, sc, bits, fp)
+            check(np.array_equal(got.view(np.uint32), want.view(np.uint32)), f'roundtrip seed {seed} {n}x{k}: not bit-identical')
+            check(int(off[0]) == 0 and int(off[-1]) == len(data) and bool(np.all(np.diff(off.astype(np.int64)) > 0)),
+                  f'roundtrip seed {seed} {n}x{k}: row offsets do not tile the data')
+
+
+def table_entries(raw):
+    ntab = struct.unpack_from('<I', raw, 416)[0]
+    return {struct.unpack_from('<I', raw, 424 + 32 * i)[0]: struct.unpack_from('<IIIIQQ', raw, 424 + 32 * i)
+            for i in range(ntab)}
+
+
+def file_roundtrip(pe, expect, check):
+    """Write -> read at the file level: every E4B11 tensor of the written file, decoded straight from the bytes with the
+    Python reference, is bit-identical to the values the codes and scales stand for."""
+    re_ = open(pe, 'rb').read()
+    te = table_entries(re_)
+    be = struct.unpack_from('<Q', re_, 24)[0]
+    n = 0
+    for slot, (_, dt, rows, cols, off, ln) in te.items():
+        if dt != DT_E4B11:
+            continue
+        _, _, _, _, ooff, oln = te[slot + 1]
+        offs = np.frombuffer(re_[be + ooff:be + ooff + oln], '<u4')
+        got = e4.decode(re_[be + off:be + off + ln], offs, cols)
+        want = expect[slot]
+        check(want.shape == (rows, cols) and np.array_equal(got.view(np.uint32), want.view(np.uint32)),
+              f'file roundtrip: slot {slot} differs from the values that were written')
+        n += 1
+    check(n == 6 * CFG['layers'], f'file roundtrip: expected {6 * CFG["layers"]} E4B11 tensors, found {n}')
+    print(f'e4b11 file roundtrip: {n} tensors bit-identical')
+
+
+def emit_scores(lib, path, out):
+    q = Qsel(lib, path, None, 1)
+    rng = np.random.default_rng(21)
+    res = []
+    for _ in range(60):
+        x, _ = random_inputs(rng, vocab=CFG['vocab'], n_bases=CFG['n_bases'], max_syllables=10)
+        res.append(q.score(x))
+    q.close()
+    np.save(out, np.concatenate([r.ravel() for r in res]))
+
+
+def kernel_tests(lib, pe, tmp, check):
+    """The AVX2 kernel against the plain C kernel (QSEL_NO_AVX2=1, run in a child process), case by case. The two sum in a
+    different order (and AVX2 uses FMA), so the scores are not bit-identical; they must agree to the same 2e-5 relative bound
+    as the float64 check. Where the machine has no AVX2 both runs are the plain kernel and the check is trivially true."""
+    a, b = os.path.join(tmp, 'k_default.npy'), os.path.join(tmp, 'k_plain.npy')
+    emit_scores(lib, pe, a)
+    env = dict(os.environ, QSEL_NO_AVX2='1')
+    r = subprocess.run([sys.executable, '-I', os.path.abspath(__file__), '--lib', lib, '--emit', b, '--emit-model', pe],
+                       env=env, capture_output=True, text=True)
+    check(r.returncode == 0, f'plain C child failed: {r.stderr[-300:]}')
+    if r.returncode == 0:
+        x, y = np.load(a), np.load(b)
+        ok = x.shape == y.shape
+        d = float(np.max(np.abs(x - y) / np.maximum(1.0, np.abs(y)))) if ok else float('inf')
+        check(ok and d < 2e-5, f'default kernel and plain C kernel differ by {d:.2e} on the E4B11 file')
+        print(f'e4b11 kernels: {x.size} scores, default vs plain C largest relative difference {d:.2e}')
+
+
+def damaged_file_tests(lib, raw, tmp, check):
+    """Every damaged file is refused with an error, never a crash. The header CRC is the reader's integrity check."""
+    hdr_len = int.from_bytes(raw[12:16], 'little')
+    p = os.path.join(tmp, 'dmg_file.qsel')
+
+    def refuses(name, body):
+        open(p, 'wb').write(bytes(body))
+        try:
+            Qsel(lib, p, None, 1).close()
+            check(False, f'{name} accepted')
+        except RuntimeError:
+            pass
+
+    def fixcrc(h):
+        struct.pack_into('<I', h, 16, 0)
+        struct.pack_into('<I', h, 16, zlib.crc32(bytes(h[:hdr_len])) & 0xffffffff)
+        return h
+    refuses('empty file', b'')
+    for name, at, val in (('wrong magic, first byte', 0, 0x58), ('wrong magic, last byte', 7, 1), ('wrong magic, digit', 6, 0x32)):
+        h = bytearray(raw)
+        h[at] = val
+        refuses(name + ' (CRC valid)', fixcrc(h))
+    refuses('wrong magic, CRC not updated', b'X' + raw[1:])
+    for cut in (4, 64, 100, hdr_len - 1, hdr_len):
+        refuses(f'file cut to {cut} bytes', raw[:cut])
+    h = bytearray(raw)
+    h[200] ^= 1
+    refuses('header byte flipped, CRC not updated', h)
+    h = bytearray(raw)
+    struct.pack_into('<I', h, 16, struct.unpack_from('<I', h, 16)[0] ^ 1)
+    refuses('wrong header CRC', h)
+    for name, delta in (('data length one too long', 1), ('data length one too short', -1), ('data length 2x', None)):
+        h = bytearray(raw)
+        dl = struct.unpack_from('<Q', h, 32)[0]
+        struct.pack_into('<Q', h, 32, dl * 2 if delta is None else dl + delta)
+        refuses(name + ' (CRC valid)', fixcrc(h))
+    h = bytearray(raw)
+    struct.pack_into('<Q', h, 24, 1)  # data offset not a multiple of 4096
+    refuses('data offset not aligned (CRC valid)', fixcrc(h))
+    h = bytearray(raw)
+    struct.pack_into('<I', h, 416, 0xffffffff)  # tensor count
+    refuses('absurd tensor count (CRC valid)', fixcrc(h))
+    refuses('trailing bytes after the data', raw + b'\0' * 64)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--lib', required=True)
+    ap.add_argument('--emit')
+    ap.add_argument('--emit-model')
     args = ap.parse_args()
+    if args.emit:
+        emit_scores(args.lib, args.emit_model, args.emit)
+        return 0
     failures = []
 
     def check(cond, what):
@@ -97,7 +233,7 @@ def main():
             print('FAIL', what)
     with tempfile.TemporaryDirectory() as tmp:
         pe, pt = os.path.join(tmp, 'e4.qsel'), os.path.join(tmp, 'twin.qsel')
-        build(pe)
+        expect = build(pe)
         build(pt, twin=True)
         check(os.path.getsize(pe) < os.path.getsize(pt), 'E4B11 file is not smaller than its f32 twin')
         model = ref.load(pt)
@@ -116,7 +252,11 @@ def main():
         for q in (a1, a3, b1):
             q.close()
 
+        roundtrip_tests(check)
+        file_roundtrip(pe, expect, check)
+        kernel_tests(args.lib, pe, tmp, check)
         raw = open(pe, 'rb').read()
+        damaged_file_tests(args.lib, raw, tmp, check)
         hdr_len = int.from_bytes(raw[12:16], 'little')
         ntab = struct.unpack_from('<I', raw, 416)[0]
 
