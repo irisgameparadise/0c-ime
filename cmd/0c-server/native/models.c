@@ -53,6 +53,12 @@ static size_t score(void *host, const void *packed, size_t bytes, float *scores,
     return w ? zc_worker_score(w,packed,bytes,scores,rows) : 0;
 }
 
+static size_t bounds(void *host, const void *packed, size_t bytes, float *lo, float *hi, size_t rows) {
+    zc_host_model *m=host;
+    zc_worker *w=zc_supervisor_begin(m->supervisor,m->timeout_ms);
+    return w ? zc_worker_score_bounds(w,packed,bytes,lo,hi,rows) : 0;
+}
+
 static bool begin(void *host) {
     zc_host_model *m=host;
     m->current=zc_supervisor_begin(m->supervisor,m->timeout_ms);
@@ -104,6 +110,7 @@ void zc_models_open(zc_models *m, const char *data, const char *user, const char
         m->rank=*zc_package_select(m->selection.package);
         m->rank.model.host=&m->selection;
         m->rank.model.score=score;
+        if (zc_package_lowrank(m->selection.package)) m->rank.model.bounds=bounds;
         options->rerank=&m->rank;
     }
     if (open_model(&m->punctuation,settings->punctuation,bundled,personal,exe,NULL)) {

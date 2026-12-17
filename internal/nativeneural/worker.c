@@ -12,7 +12,7 @@ struct zc_worker {
     zc_process *process;
     int64_t (*clock_ms)(void);
     int64_t *retry_at;
-    bool punct, timed_out;
+    bool punct, timed_out, lowrank, bounds_off, input_error;
     uint32_t seq;
     unsigned missed, late;
     int64_t deadline, sent[LATE_MAX];
@@ -109,6 +109,7 @@ zc_worker *zc_launch(const zc_worker_config *c, const atomic_bool *cancel, const
         return NULL;
     }
     w->punct=c->punctuation;
+    w->lowrank=c->lowrank;
     zc_worker_begin(w,10000);
     int ready=receive(w,true,cancel);
     if (ready!=1 || u32(w->in)!=88 || memcmp(w->in+4,"0CNEURAL",8) ||
@@ -140,8 +141,9 @@ static bool discard(zc_worker *w, uint32_t next) {
 }
 
 // 逾時不讓舊回覆進入新請求。超過兩秒未回或連續八次逾時就結束該程序。
-static bool call(zc_worker *w, const void *body, size_t bytes, size_t rows, float *out) {
+static bool call(zc_worker *w, const void *body, size_t bytes, size_t rows, float *out, uint8_t op, float *out_hi) {
     w->timed_out=false;
+    w->input_error=false;
     if (zc_worker_dead(w) || !body || !out || bytes>REQUEST_MAX-5) return false;
     if (zc_monotonic_ns()>=w->deadline) { w->timed_out=true; return false; }
     while (w->late) {
@@ -164,7 +166,7 @@ static bool call(zc_worker *w, const void *body, size_t bytes, size_t rows, floa
     w->size+=9+bytes;
     store32(buf+left,(uint32_t)bytes+5);
     store32(buf+left+4,++w->seq);
-    buf[left+8]=w->punct ? 2 : 1;
+    buf[left+8]=op;
     memcpy(buf+left+9,body,bytes);
     int64_t sent=zc_monotonic_ns();
     for (;;) {
@@ -179,11 +181,19 @@ static bool call(zc_worker *w, const void *body, size_t bytes, size_t rows, floa
     }
     if (u32(w->in)<5 || u32(w->in+4)!=w->seq) goto failed;
     w->missed=0;
-    if (w->in[8]==INPUT_ERROR) return false;
-    size_t count=w->punct ? rows*ZC_PUNCT_CLASSES : rows;
+    if (w->in[8]==INPUT_ERROR) { w->input_error=true; return false; }
+    size_t count=w->punct ? rows*ZC_PUNCT_CLASSES : op==3 ? 2*rows : rows;
     size_t header=w->punct ? 13 : 9;
     if (w->in[8] || u32(w->in)!=header+4*count || u32(w->in+9)!=rows ||
         (w->punct && u32(w->in+13)!=ZC_PUNCT_CLASSES)) goto failed;
+    if (op==3) {
+        for (size_t i=0; i<rows; ++i) {
+            out[i]=f32(w->in+4+header+4*i);
+            out_hi[i]=f32(w->in+4+header+4*(rows+i));
+            if (!isfinite(out[i]) || !isfinite(out_hi[i]) || out[i]>out_hi[i]) goto failed;
+        }
+        return true;
+    }
     for (size_t i=0; i<count; ++i) {
         out[i]=f32(w->in+4+header+4*i);
         if (!isfinite(out[i])) goto failed;
@@ -200,7 +210,19 @@ failed:
 size_t zc_worker_score(void *host, const void *packed, size_t bytes, float *scores, size_t rows) {
     zc_worker *w=host;
     if (!w || w->punct || !rows || rows>2*ZC_SEQ_CANDIDATES) return 0;
-    return call(w,packed,bytes,rows,scores) ? rows : 0;
+    return call(w,packed,bytes,rows,scores,1,NULL) ? rows : 0;
+}
+
+size_t zc_worker_score_bounds(void *host, const void *packed, size_t bytes, float *lo, float *hi, size_t rows) {
+    zc_worker *w=host;
+    if (!w || w->punct || !w->lowrank || w->bounds_off || !rows || rows>2*ZC_SEQ_CANDIDATES) return 0;
+    if (call(w,packed,bytes,rows,lo,3,hi)) return rows;
+    if (!w->input_error) return 0;
+    // EINPUT 有兩種可能：舊 worker 不認得動作 3，或請求本身不合法。補送動作 1：成功才記為不支援。
+    if (!call(w,packed,bytes,rows,lo,1,NULL)) return 0;
+    w->bounds_off=true;
+    memcpy(hi,lo,rows*sizeof *hi);
+    return rows;
 }
 
 bool zc_worker_punct(void *host, const int64_t *ids, size_t n, float *probs) {
@@ -212,5 +234,5 @@ bool zc_worker_punct(void *host, const int64_t *ids, size_t n, float *probs) {
         store32(body+4+8*i,(uint32_t)ids[i]);
         store32(body+8+8*i,(uint32_t)((uint64_t)ids[i]>>32));
     }
-    return call(w,body,4+8*n,n,probs);
+    return call(w,body,4+8*n,n,probs,2,NULL);
 }

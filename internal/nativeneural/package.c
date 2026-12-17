@@ -72,6 +72,7 @@ bool zc_package_verify(zc_worker_config *cfg) {
             if (ok) flags=(uint32_t)little(fl,4);
         }
         bool tail=flags&1;
+        cfg->lowrank=flags&2;
         uint64_t offset=little(h+24,8), length=little(h+32,8);
         ok=ok && !(flags&~3u) && offset>=sizeof(h) && offset<size && (tail ? length<=size-offset : length==size-offset) &&
             seek_data(f,offset) && zc_sha256_file(f,length,cfg->data_sha) &&
@@ -182,6 +183,21 @@ static bool read_source(zc_worker_config *cfg, yyjson_val *source) {
     return true;
 }
 
+// 檔頭 v3 的 flags bit1（低秩）。只讀檔頭；讀不到就當沒有，worker 啟動與驗證時才會真正檢查。
+static bool header_lowrank(const char *path) {
+    uint64_t size;
+    FILE *f=zc_pack_regular(path,&size,false);
+    if (!f) return false;
+    uint8_t h[424];
+    bool low=fread(h,1,sizeof(h),f)==sizeof(h) && !memcmp(h,"0CQSEL1",8) && little(h+8,4)==3 && (little(h+420,4)&2);
+    fclose(f);
+    return low;
+}
+
+bool zc_package_lowrank(const zc_package *p) {
+    return p && p->config.lowrank;
+}
+
 zc_package *zc_package_prepare(const char *dir, const uint8_t dictionary[32]) {
     size_t bytes;
     char *json=zc_pack_read(dir,"manifest.json",SIZE_MAX,false,&bytes);
@@ -202,6 +218,7 @@ zc_package *zc_package_prepare(const char *dir, const uint8_t dictionary[32]) {
             (!dictionary || paired_vocab(dictionary,m,raw,bytes)) &&
             (p->vocab=zc_vocab_new(raw,bytes)) && (dictionary ? selection(p,m) : punctuation(p,m)) &&
             p->config.model && read_source(&p->config,yyjson_obj_get(files,"model.onnx"));
+        if (ok && dictionary) p->config.lowrank=header_lowrank(p->config.model);
     }
     free(raw);
     yyjson_doc_free(doc);

@@ -15,6 +15,8 @@ void zc_package_free(zc_package *p);
 // 常駐程序先驗證 manifest 和字表，模型資料段由 zc_launch 在背景驗證。
 zc_package *zc_package_prepare(const char *dir, const uint8_t dictionary[32]);
 bool zc_package_verify(zc_worker_config *cfg);
+// 模型檔宣告低秩輸出表（檔頭 flags bit1）：宿主可對 worker 送動作 3。
+bool zc_package_lowrank(const zc_package *p);
 
 // 回傳值借用套件的模型路徑與字表，最後一個使用者結束後才釋放套件。
 // score 和 host 由宿主依同步或背景啟動方式填入。類型不符回傳 NULL。

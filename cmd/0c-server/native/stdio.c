@@ -52,6 +52,12 @@ static size_t eval_score(void *host, const void *packed, size_t bytes, float *sc
     return count;
 }
 
+static size_t eval_bounds(void *host, const void *packed, size_t bytes, float *lo, float *hi, size_t rows) {
+    console *c=host;
+    zc_worker *w=zc_supervisor_begin_ns(c->supervisor,c->timeout_ns);
+    return w ? zc_worker_score_bounds(w,packed,bytes,lo,hi,rows) : 0;
+}
+
 static bool fuzzy_eval(console *c, field *eval, zc_options *options) {
     field *policy=yyjson_obj_get(eval,"Policy");
     field *margin=yyjson_obj_get(policy,"Margin"), *single=yyjson_obj_get(policy,"Short");
@@ -83,6 +89,7 @@ static bool fuzzy_eval(console *c, field *eval, zc_options *options) {
     c->rank=*zc_package_select(c->package);
     c->rank.model.host=c;
     c->rank.model.score=eval_score;
+    if (zc_package_lowrank(c->package)) c->rank.model.bounds=eval_bounds;
     options->rerank=&c->rank;
     return true;
 }

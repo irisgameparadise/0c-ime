@@ -10,9 +10,12 @@
  *   請求：u32 序號 u8 動作，接著
  *     動作 1（選字）：qsel_score_packed 的位元組（APP mobile/neural Pack 的格式）
  *     動作 2（補標點）：u32 L、int64 ids[L]
+ *     動作 3（選字區間）：同動作 1 的位元組。舊 worker 不認得，回 QSEL_EINPUT 並繼續服務。
  *   回覆：u32 序號 u8 狀態（0 成功、其他是 QSEL_E*），成功時接著
  *     動作 1：u32 R、float32 scores[R]
  *     動作 2：u32 L、u32 C、float32 probs[L][C]
+ *     動作 3：u32 R、float32 lo[R]、float32 hi[R]；lo[i] <= qsel_score 的第 i 個分數 <= hi[i]，
+ *       lo[i]==hi[i] 表示該列就是精確分（原位元型樣）。檔內沒有低秩表時全部列都精確。
  *
  * 輸入不合法（QSEL_EINPUT）只回狀態，worker 繼續服務；其他錯誤回狀態後結束。stdin 關閉就結束。
  * 不讀環境變數以外的設定、不寫檔、不連網；stderr 只在啟動失敗時寫一行原因（不含使用者文字）。 */
@@ -141,7 +144,7 @@ static int run(int argc, char **argv) {
         memcpy(reply, &seq, 4);
         const uint8_t *body = buf + 5;
         size_t blen = len - 5, onum = 0, head = 5;
-        if (op == 1) {
+        if (op == 1 || op == 3) {
             int64_t sh[4];
             size_t R = 0;
             if (blen < sizeof sh) {
@@ -149,18 +152,32 @@ static int run(int argc, char **argv) {
             } else {
                 memcpy(sh, body, sizeof sh);
                 R = sh[2] > 0 && sh[2] < (1 << 20) ? (size_t)sh[2] : 0;
-                if (R * 4 > ocap) {
+                if (R * 8 > ocap) {
                     free(out);
-                    out = malloc(ocap = R * 4 + 64);
+                    out = malloc(ocap = R * 8 + 64);
                     if (!out) return fail("reply", QSEL_ENOMEM);
                 }
                 size_t n = 0;
-                rc = R ? qsel_score_packed(m, body, blen, (float *)(void *)out, R, &n) : QSEL_EINPUT;
+                if (op == 1) {
+                    rc = R ? qsel_score_packed(m, body, blen, (float *)(void *)out, R, &n) : QSEL_EINPUT;
+                } else if (!R) {
+                    rc = QSEL_EINPUT;
+                } else {
+                    float *lo = (float *)(void *)out, *hi = lo + R;
+                    rc = qsel_score_bounds_packed(m, body, blen, lo, hi, NULL, R, &n);
+                    for (size_t i = 0; !rc && i < R; i++)
+                        if (!(lo[i] - lo[i] == 0 && hi[i] - hi[i] == 0 && lo[i] <= hi[i])) {
+                            /* 這份建置判不出區間：整批改送精確分（lo==hi），仍然正確 */
+                            rc = qsel_score_packed(m, body, blen, lo, R, &n);
+                            if (!rc) memcpy(hi, lo, R * 4);
+                            break;
+                        }
+                }
             }
             if (!rc) {
                 uint32_t r32 = (uint32_t)R;
                 memcpy(reply + 5, &r32, 4);
-                head = 9, onum = R * 4;
+                head = 9, onum = R * (op == 3 ? 8 : 4);
             }
         } else if (op == 2) {
             uint32_t L = 0;

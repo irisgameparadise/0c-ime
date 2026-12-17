@@ -10,6 +10,7 @@ typedef struct {
     bool punctuation;
     uint8_t data_sha[32], source_sha[32];
     bool verify_model; // 延後驗證時只有來源雜湊，啟動前再驗證 qsel 資料段
+    bool lowrank; // 檔頭 flags bit1：檔內有低秩輸出表，worker 可答動作 3（區間分數）
 } zc_worker_config;
 
 // 啟動與暖機會等待握手，交由宿主在輸入執行緒以外呼叫。每個 handle 同時只服務一個請求。
@@ -22,5 +23,7 @@ bool zc_worker_timed_out(const zc_worker *worker);
 bool zc_worker_dead(const zc_worker *worker);
 // 分別供 zc_sequence.score 和 zc_punctuator.score 使用。逾時或模型不可用即回退。
 size_t zc_worker_score(void *host, const void *packed, size_t bytes, float *scores, size_t rows);
+// 動作 3：對每列回 [lo,hi] 包住精確分數，lo==hi 表示該列精確。舊 worker 不認得時回退動作 1（lo==hi），回 0 代表失敗。
+size_t zc_worker_score_bounds(void *host, const void *packed, size_t bytes, float *lo, float *hi, size_t rows);
 bool zc_worker_punct(void *host, const int64_t *ids, size_t n, float *probs);
 #endif
