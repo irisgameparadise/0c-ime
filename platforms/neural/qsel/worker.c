@@ -41,11 +41,14 @@
 /* Diagnostic build only: QSEL_COUNT_FILE=<path> makes the worker rewrite that file after every request with the number
  * of requests per action and how many of them read the cold rows of a low-rank file. */
 extern uint64_t qsel_lr_test_reads, qsel_lr_test_bytes;
+static uint64_t startup_cold_reads, startup_cold_bytes;
 static uint64_t cnt_op1, cnt_op3, cnt_cold_req1, cnt_cold_req3, cold_reads1, cold_reads3, cold_bytes1, cold_bytes3;
 static void write_counts(void) {
     const char *p = getenv("QSEL_COUNT_FILE");
     FILE *f = p && *p ? fopen(p, "w") : NULL;
     if (!f) return;
+    fprintf(f, "startup_cold_reads %llu\nstartup_cold_bytes %llu\n", (unsigned long long)startup_cold_reads,
+            (unsigned long long)startup_cold_bytes);
     fprintf(f,
             "requests_action1 %llu\nrequests_action1_reading_cold %llu\ncold_reads_action1 %llu\ncold_bytes_action1 %llu\n"
             "requests_action3 %llu\nrequests_action3_reading_cold %llu\ncold_reads_action3 %llu\ncold_bytes_action3 %llu\n",
@@ -89,6 +92,11 @@ static int warm(qsel_model *m) {
         for (int j = 0; j < 4; j++) mask[i * 4 + j] = j <= i;
     qsel_inputs in = {4, 1, 1, 1, ids, bases, tones, types, pos, mask, proj, tnode, tid};
     float s;
+    if (qsel_format(m) & QSEL_FMT_LOWRANK_ON) {
+        /* 低秩檔：暖機走區間路徑，不把整段冷列讀進來（那會在啟動時多讀一次整段冷列） */
+        float lo, hi;
+        return qsel_score_bounds(m, &in, &lo, &hi, NULL);
+    }
     return qsel_score(m, &in, &s);
 }
 
@@ -134,6 +142,10 @@ static int run(int argc, char **argv) {
     if (prefix && qsel_kind(m) == QSEL_SELECT && (rc = qsel_set_prefix_cache(m, prefix))) return fail("prefix cache", rc);
     if ((rc = warm(m))) return fail("warm-up", rc);
 
+#ifdef QSEL_TEST_HOOKS
+    startup_cold_reads = qsel_lr_test_reads, startup_cold_bytes = qsel_lr_test_bytes;
+    write_counts();
+#endif
     uint8_t ready[8 + 16 + 64];
     uint32_t v[4] = {PROTOCOL, (uint32_t)qsel_kind(m), (uint32_t)qsel_classes(m), 0};
 #if defined(__x86_64__) || defined(_M_X64)
