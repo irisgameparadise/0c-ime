@@ -683,7 +683,7 @@ static void e4_row(const uint8_t *p, const uint8_t *end, int k, float *o) {
         if (w < 2 || w > 12 || end - p < 2 + 8 * w) { p = end; break; }
         uint16_t sh;
         memcpy(&sh, p, 2);
-        float s = h2f(sh);
+        float s = qsel_f16_to_f32_scalar(sh);
         p += 2;
         if (!isfinite(s)) { p = end; break; }
         const int L = (1 << (w - 1)) - 1;
