@@ -1,0 +1,194 @@
+# Correctness of qsel on macOS (Apple silicon and Intel) and Windows (x64 and ARM64), on a fork.
+# Scores and bit patterns only; nothing here measures speed. Every test is run even if an earlier one failed, and each
+# line of the job summary says PASS, FAIL or NOT RUN with the reason, so nothing is skipped silently.
+name: qsel extra platforms
+
+on:
+  push:
+    branches: ['ci/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qsel-ci-extra-${{ github.ref }}
+  cancel-in-progress: false  # a newer push must not cancel slow macOS/Windows jobs that are still queued or running
+
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel]  # Apple silicon runners (macos-14, macos-15) were not available to this account: reported as NOT RUN below
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: NumPy in a virtual environment
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install numpy
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Tests
+        shell: bash
+        run: |
+          SUM="$GITHUB_STEP_SUMMARY"
+          echo "### ${{ matrix.runner }} ($(uname -m), $(sw_vers -productVersion))" >> "$SUM"
+          rc=0
+          T() { name="$1"; shift; if "$@"; then echo "- PASS $name" >> "$SUM"; else echo "- FAIL $name" >> "$SUM"; rc=1; fi; }
+          Q=platforms/neural/qsel
+          T "make test (sizes, disk fake sysfs, binary16 and E4B11 bit references, qsel_test.py, qsel_e4_test.py, plain-C repeat on x86-64)" make -C $Q test
+          T "make lowrank-test (Go fixtures, interval inclusion)" make -C $Q lowrank-test
+          T "go test ./internal/neural/qsel" go test ./internal/neural/qsel
+          # qsel_test.py prints "lowrank: ... (N undecidable on this build)"; 0 means the interval path certifies here
+          out=$(python3 -I $Q/qsel_test.py --lib build/qsel/libqsel.so 2>&1) || true
+          line=$(echo "$out" | grep 'undecidable' || true)
+          echo "$line"
+          case "$line" in *"(0 undecidable"*) echo "- PASS low-rank 30 cases: $line" >> "$SUM";; *) echo "- FAIL low-rank 30 cases: ${line:-no line printed}" >> "$SUM"; rc=1;; esac
+          cat > "$RUNNER_TEMP/disk_probe.c" <<'EOF'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include "qsel_disk.h"
+          int main(int argc, char **argv) {
+              const char *names[] = {"unknown", "ssd", "hdd"};
+              for (int i = 1; i < argc; i++) {
+                  int c = qsel_disk_class(argv[i]);
+                  printf("%s -> %s\n", argv[i], c >= 0 && c <= 2 ? names[c] : "?");
+              }
+              return 0;
+          }
+          EOF
+          cc -O2 -std=c11 -I $Q -o "$RUNNER_TEMP/disk_probe" "$RUNNER_TEMP/disk_probe.c" $Q/qsel_disk.c
+          p1=$("$RUNNER_TEMP/disk_probe" "$GITHUB_WORKSPACE/go.mod" "$RUNNER_TEMP")
+          p2=$(QSEL_DISK=ssd "$RUNNER_TEMP/disk_probe" "$GITHUB_WORKSPACE/go.mod")
+          p3=$(QSEL_DISK=hdd "$RUNNER_TEMP/disk_probe" "$GITHUB_WORKSPACE/go.mod")
+          echo "$p1"; echo "$p2"; echo "$p3"
+          { echo "- Disk probe on this runner (real probe, then QSEL_DISK=ssd, QSEL_DISK=hdd):"; echo '```'; echo "$p1"; echo "$p2"; echo "$p3"; echo '```'; } >> "$SUM"
+          # exp/log error constants of this machine's libm, for qsel_cert_consts.h (about three minutes each)
+          mkdir -p build/cc
+          if [ "$(uname -m)" = x86_64 ]; then
+            cc -O3 -std=c11 -DQSEL_VARIANT=base $Q/qsel_cert_consts.c $Q/qsel_lowrank.c $Q/qsel_disk.c -o build/cc/cc_base -lm -lpthread
+            cc -O3 -std=c11 -mavx2 -mfma -mf16c -DQSEL_VARIANT=avx2 $Q/qsel_cert_consts.c $Q/qsel_lowrank.c $Q/qsel_disk.c -o build/cc/cc_avx2 -lm -lpthread
+            consts=$(build/cc/cc_base; build/cc/cc_avx2)
+          else
+            cc -O3 -std=c11 $Q/qsel_cert_consts.c $Q/qsel_lowrank.c $Q/qsel_disk.c -o build/cc/cc_plain -lm -lpthread
+            consts=$(build/cc/cc_plain)
+          fi
+          echo "$consts"
+          { echo "- Constants measured on this runner (the lines for qsel_cert_consts.h):"; echo '```'; echo "$consts"; echo '```'; } >> "$SUM"
+          exit $rc
+      - name: Job summary, repeated in the log
+        if: always()
+        shell: bash
+        run: cat "$GITHUB_STEP_SUMMARY" || true
+
+  macos-arm64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Report
+        shell: bash
+        run: |
+          echo "### macos arm64 (Apple silicon)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- NOT RUN: Apple silicon cloud runners were not available to this account (macos-14 and macos-15 were cancelled with no runner assigned); the NEON path is covered by ubuntu-24.04-arm, and on Apple silicon the low-rank path falls back to the exact table" >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            arch: x64
+          - runner: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: MSVC build of the worker (build_windows.cmd, with the /arch:AVX2 variant)
+        id: msvc
+        continue-on-error: true
+        shell: cmd
+        run: call platforms\neural\qsel\build_windows.cmd %RUNNER_TEMP%\qsel-msvc && dir %RUNNER_TEMP%\qsel-msvc\0c-neural.exe
+      - name: Tests with the runner's own C compiler
+        shell: bash
+        run: |
+          SUM="$GITHUB_STEP_SUMMARY"
+          echo "### ${{ matrix.runner }} (${{ matrix.arch }}), $(uname -s)" >> "$SUM"
+          rc=0
+          T() { name="$1"; shift; if "$@"; then echo "- PASS $name" >> "$SUM"; else echo "- FAIL $name" >> "$SUM"; rc=1; fi; }
+          N() { echo "- NOT RUN $1: $2" >> "$SUM"; }
+          if [ "${{ steps.msvc.outcome }}" = success ]; then echo "- PASS MSVC build_windows.cmd (base and /arch:AVX2 objects, worker linked)" >> "$SUM"; else echo "- FAIL MSVC build_windows.cmd (see the step log)" >> "$SUM"; rc=1; fi
+          Q=platforms/neural/qsel
+          B="$(cygpath -m "$RUNNER_TEMP")/qsel-gcc"; mkdir -p "$B"  # forward slashes: a backslash path loses its separators in bash -c
+          if [ "${{ matrix.arch }}" = arm64 ]; then
+            # a native ARM64 compiler only: an x86-64 gcc would build a DLL that an ARM64 Python cannot load
+            CC=$(command -v clang || true)
+            # the target comes from the "Target:" line of --version (-dumpmachine can print nothing on this runner)
+            TGT=$("$CC" --version 2>&1 | sed -n 's/^Target: *//p' | head -1)
+            echo "clang target: ${TGT:-unknown}"; echo "- clang target: ${TGT:-unknown}" >> "$SUM"
+            if [ -n "$CC" ] && ! echo "$TGT" | grep -Eiq 'aarch64|arm64'; then N "everything below" "clang here targets ${TGT:-an unknown machine}, not ARM64"; echo "- NOT RUN: no ARM64 clang"; exit $rc; fi
+            LIBS_ALL="-lbcrypt"; LIBS_M=""
+          else
+            CC=$(command -v gcc || command -v clang || true)
+            LIBS_ALL="-lm -lpthread -lbcrypt"; LIBS_M="-lm"
+          fi
+          [ -n "$CC" ] && CC=$(basename "$CC")  # the path may contain spaces (/c/Program Files/LLVM/bin/clang); the bare name is on PATH
+          if [ -z "$CC" ]; then N "everything below" "no suitable C compiler on this runner (MSVC is covered by build_windows.cmd)"; echo "- NOT RUN: no compiler"; exit $rc; fi
+          echo "compiler: $CC ($($CC --version | head -1))"
+          echo "- compiler used for the tests: $($CC --version | head -1)" >> "$SUM"
+          if ! python -c "import numpy" 2>/dev/null; then python -m pip install numpy || true; fi
+          if python -c "import numpy" 2>/dev/null; then PY=python; else PY=; N "python tests" "NumPy could not be installed on this runner"; fi
+          W="-O3 -std=c11 -Wall -Wextra"
+          export CC W B Q PY LIBS_ALL LIBS_M
+          T "binary16 bit reference" bash -c "$CC $W -o $B/f16t.exe $Q/qsel_f16_test.c && $PY -I $Q/qsel_f16_ref.py --exe $B/f16t.exe --dump $B/f16.bin"
+          if [ "${{ matrix.arch }}" = x64 ]; then
+            T "binary16 F16C compare" bash -c "$CC $W -mavx2 -mf16c -o $B/f16c.exe $Q/qsel_f16_f16c_test.c && $PY -I $Q/qsel_f16_ref.py --exe $B/f16t.exe --dump $B/f16.bin --f16c $B/f16c.exe"
+          fi
+          T "E4B11 bit reference" bash -c "$CC $W -o $B/e4t.exe $Q/qsel_e4_test.c && $PY -I $Q/qsel_e4_ref.py --exe $B/e4t.exe --dump $B/e4.bin"
+          T "size arithmetic" bash -c "$CC $W -D_FILE_OFFSET_BITS=64 -UNDEBUG -o $B/sizes.exe $Q/qsel_sizes_test.c $Q/qsel_lowrank.c $Q/qsel_disk.c $LIBS_ALL && $B/sizes.exe"
+          T "disk probe tests (QSEL_DISK, fake sysfs tree)" bash -c "$CC $W -UNDEBUG -o $B/disk_test.exe $Q/qsel_disk_test.c && rm -rf $B/disk_fake && mkdir -p $B/disk_fake && $B/disk_test.exe $B/disk_fake"
+          # library for the Python tests
+          if [ "${{ matrix.arch }}" = x64 ]; then
+            for v in base avx2; do
+              extra=""; [ $v = avx2 ] && extra="-mavx2 -mfma -mf16c"
+              $CC $W $extra -DQSEL_VARIANT=$v -c -o $B/qsel_$v.o $Q/qsel.c || rc=1
+            done
+            $CC $W -c -o $B/qsel_dispatch.o $Q/qsel_dispatch.c && $CC $W -c -o $B/qsel_lowrank.o $Q/qsel_lowrank.c && $CC $W -c -o $B/qsel_disk.o $Q/qsel_disk.c
+            $CC -shared -o $B/qsel.dll $B/qsel_base.o $B/qsel_avx2.o $B/qsel_dispatch.o $B/qsel_lowrank.o $B/qsel_disk.o -lpthread -lbcrypt -lm || rc=1
+          else
+            N "qsel.dll and the Python tests (qsel_test.py, qsel_e4_test.py, low-rank 30 cases)" "no ARM64 gcc on this runner, and a DLL built by clang for the MSVC target exports nothing (qsel.h has no dllexport), so ctypes cannot load it"
+          fi
+          if [ -n "$PY" ] && [ -f $B/qsel.dll ]; then
+            T "qsel_test.py" $PY -I $Q/qsel_test.py --lib $B/qsel.dll
+            T "qsel_e4_test.py" $PY -I $Q/qsel_e4_test.py --lib $B/qsel.dll
+            if [ "${{ matrix.arch }}" = x64 ]; then
+              T "qsel_test.py with QSEL_NO_AVX2=1" env QSEL_NO_AVX2=1 $PY -I $Q/qsel_test.py --lib $B/qsel.dll
+              T "qsel_e4_test.py with QSEL_NO_AVX2=1" env QSEL_NO_AVX2=1 $PY -I $Q/qsel_e4_test.py --lib $B/qsel.dll
+            fi
+            out=$($PY -I $Q/qsel_test.py --lib $B/qsel.dll 2>&1) || true
+            line=$(echo "$out" | grep 'undecidable' || true)
+            echo "$line"
+            case "$line" in *"(0 undecidable"*) echo "- PASS low-rank 30 cases: $line" >> "$SUM";; *) echo "- FAIL low-rank 30 cases: ${line:-no line printed}" >> "$SUM"; rc=1;; esac
+          else
+            [ "${{ matrix.arch }}" = x64 ] && N "qsel_test.py, qsel_e4_test.py, low-rank 30 cases" "no NumPy or the library did not build"
+          fi
+          T "make lowrank-test equivalent (Go fixtures, interval inclusion)" bash -c "$CC $W -UNDEBUG -o $B/lr_test.exe $Q/qsel_lowrank_test.c $LIBS_M && rm -rf $B/lr_fixture && mkdir -p $B/lr_fixture && QSEL_LR_FIXTURE=\$(cd $B/lr_fixture && pwd -W 2>/dev/null || pwd) go test ./internal/neural/qsel -run LowRankFixture -count=1 && $B/lr_test.exe $B/lr_fixture"
+          T "go test ./internal/neural/qsel" go test ./internal/neural/qsel
+          exit $rc
+      - name: Job summary, repeated in the log
+        if: always()
+        shell: bash
+        run: cat "$GITHUB_STEP_SUMMARY" || true
