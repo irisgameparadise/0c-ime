@@ -8,6 +8,8 @@ on:
     paths:
       - platforms/neural/qsel/**
       - internal/neural/qsel/**
+      - core/native/rerank.c
+      - scripts/check_rerank_gate.sh
       - .github/workflows/qsel-lowrank.yml
   workflow_dispatch:
 
@@ -35,6 +37,8 @@ jobs:
           go-version-file: go.mod
       - name: Install the C toolchain and NumPy
         run: sudo apt-get update && sudo apt-get install -y build-essential python3-numpy
+      - name: Rerank source gate (exact scores reach the decision only through the allowed lines)
+        run: sh scripts/check_rerank_gate.sh
       - name: Go converter tests
         run: go test ./internal/neural/qsel
       - name: qsel tests (AVX2 and base paths)
