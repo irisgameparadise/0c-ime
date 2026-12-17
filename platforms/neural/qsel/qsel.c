@@ -442,7 +442,7 @@ static int parse(qsel_model *m) {
                 len > m->map_len - doff - off || elements > UINT64_MAX / 2 || len != elements * 2)
                 return QSEL_EFORMAT;
             cold_off = doff + off, cold_len = len;
-            e[slot] = (entry_t){1, DT_COLD, rows, cols, NULL};
+            e[slot] = (entry_t){1, DT_COLD, rows, cols, NULL, 0};
             continue;
         }
         if (off > dlen || len > dlen - off) return QSEL_EFORMAT;
