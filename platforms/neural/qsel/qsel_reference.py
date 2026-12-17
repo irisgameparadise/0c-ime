@@ -30,6 +30,8 @@ def load(path, data_path=None):
         b = np.asarray(data[off:off + ln])
         if dt == 1:
             raw_t[slot] = np.frombuffer(b, np.float32).reshape(rows, cols).astype(np.float64)
+        elif dt == 4:
+            raw_t[slot] = np.frombuffer(b, np.float16).reshape(rows, cols).astype(np.float64)
         elif dt == 3:
             raw_t[slot] = np.frombuffer(b, np.int64).copy()
         else:

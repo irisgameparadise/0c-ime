@@ -31,7 +31,9 @@ CFG = dict(hidden=128, layers=2, heads=2, head_dim=64, inter=96, vocab=301, n_ba
            block=16, reading_type=1, eps=float(np.float32(1e-5)), attn_scale=0.125)
 
 
-def build(path, seed=1):
+def build(path, seed=1, fmt='q4'):
+    """隨機小模型。fmt：q4（v1，4-bit 權重）；f16（v2，線性層與輸入嵌入／輸出層為 binary16，輸出層與輸入嵌入共用同一段）；
+    f32（v2，f32，權重值與 f16 版逐值相同：同一個種子下是 f16 版的 f32 孿生，分數必須逐位元相同）。"""
     rng = np.random.default_rng(seed)
     D, I, V = CFG['hidden'], CFG['inter'], CFG['vocab']
     out_ids = np.concatenate([[4, 6], np.arange(8, V)]).astype(np.int64)
@@ -43,6 +45,13 @@ def build(path, seed=1):
         blobs.append((slot, conv.DT_F32, a.shape[0], a.shape[1], a.tobytes()))
 
     def q4(slot, n, k, scale):
+        if fmt != 'q4':
+            w = np.float16(rng.standard_normal((n, k)) * scale)  # 兩種 v2 版取同樣的 binary16 值
+            if fmt == 'f16':
+                blobs.append((slot, conv.DT_F16, n, k, w.tobytes()))
+            else:
+                f32(slot, w.astype(np.float32))
+            return
         q = rng.integers(0, 256, (n, k // 2), dtype=np.uint8)
         blobs.append((slot, conv.DT_Q4B16, n, k, q.tobytes()))
         f32(slot + 1, rng.uniform(0.2, 1.0, (n, k // 16)) * scale)
@@ -51,7 +60,14 @@ def build(path, seed=1):
     f32(conv.S_FINAL_NORM, norm())
     f32(conv.S_HEAD_DENSE, rng.standard_normal((D, D)) / np.sqrt(D))
     f32(conv.S_HEAD_NORM, norm())
-    f32(conv.S_DEC_EMB, rng.standard_normal((V, D)))
+    if fmt == 'q4':
+        f32(conv.S_DEC_EMB, rng.standard_normal((V, D)))
+    else:
+        emb = np.float16(rng.standard_normal((V, D)))
+        if fmt == 'f16':
+            blobs.append((conv.S_DEC_EMB, conv.DT_F16, V, D, emb.tobytes()))
+        else:
+            f32(conv.S_DEC_EMB, emb.astype(np.float32))
     f32(conv.S_BASE_EMB, rng.standard_normal((CFG['n_bases'], D)))
     f32(conv.S_TONE_EMB, rng.standard_normal((CFG['n_tones'], D)))
     f32(conv.S_TYPE_EMB, rng.standard_normal((CFG['n_types'], D)))
@@ -59,7 +75,9 @@ def build(path, seed=1):
     bias = rng.standard_normal((1, V))
     bias[0, np.setdiff1d(np.arange(V), out_ids)] = -np.inf
     f32(conv.S_OUT_BIAS, bias)
-    q4(conv.S_OUT_Q, V, D, 0.1)
+    tied = fmt != 'q4'  # v2：輸出層與輸入嵌入共用同一段（slot 10 指向 slot 4 的位置）
+    if not tied:
+        q4(conv.S_OUT_Q, V, D, 0.1)
     for l in range(CFG['layers']):
         b = conv.S_LAYER0 + l * conv.S_LAYER_STRIDE
         if l:
@@ -72,9 +90,13 @@ def build(path, seed=1):
     for slot, dt, rows, cols, raw in sorted(blobs):
         data += b'\0' * (-len(data) % 64)  # the smallest alignment the runtime accepts
         table.append((slot, dt, rows, cols, len(data), len(raw)))
+        if tied and slot == conv.S_DEC_EMB:
+            table.append((conv.S_OUT_Q, dt, rows, cols, len(data), len(raw)))
         data += raw
+    table.sort()
     import hashlib
-    h = conv.header(cfg, table, conv.DATA_ALIGN, len(data), hashlib.sha256(data).digest(), b'\0' * 32)
+    h = conv.header(cfg, table, conv.DATA_ALIGN, len(data), hashlib.sha256(data).digest(), b'\0' * 32,
+                    version=1 if fmt == 'q4' else 3 if fmt == 'f16' else 2)
     with open(path, 'wb') as f:
         f.write(h + b'\0' * (conv.DATA_ALIGN - len(h)) + data)
 
@@ -170,6 +192,72 @@ def prefix_tests(lib, path, check):
         h.close()
 
 
+def weight_format_tests(lib, tmp, check):
+    """binary16 權重（dtype 4）：對 float64 參考的誤差、與 f32 孿生逐位元相同、1／3 執行緒相同、舊版讀取器與壞檔拒絕。"""
+    h16, h32 = os.path.join(tmp, 'f16.qsel'), os.path.join(tmp, 'f16twin.qsel')
+    build(h16, fmt='f16')
+    build(h32, fmt='f32')
+    check(os.path.getsize(h16) < os.path.getsize(h32), 'f16 file is not smaller than its f32 twin')
+    model = ref.load(h16)
+    a1, a3, b1 = Qsel(lib, h16, None, 1), Qsel(lib, h16, None, 3), Qsel(lib, h32, None, 1)
+    rng = np.random.default_rng(16)
+    worst = 0.0
+    for i in range(40):
+        x, _ = random_inputs(rng, vocab=CFG['vocab'], n_bases=CFG['n_bases'], max_syllables=10)
+        want, got = ref.forward(model, x), a1.score(x)
+        d = float(np.max(np.abs(got - want) / np.maximum(1.0, np.abs(want))))
+        worst = max(worst, d)
+        check(d < 2e-5, f'f16 case {i}: relative difference {d:.2e} from float64')
+        check(np.array_equal(got, b1.score(x)), f'f16 case {i}: differs from the f32 file holding the same values')
+        check(np.array_equal(got, a3.score(x)), f'f16 case {i}: thread counts differ')
+    print(f'f16: 40 random cases, largest relative difference from float64 {worst:.2e}')
+    for q in (a1, a3, b1):
+        q.close()
+    raw = open(h16, 'rb').read()
+    hdr_len = int.from_bytes(raw[12:16], 'little')
+
+    def refile(name, edit):
+        """改檔頭、重算 CRC，只留要測的那一處不合法。"""
+        h = bytearray(raw)
+        edit(h)
+        struct.pack_into('<I', h, 16, 0)
+        struct.pack_into('<I', h, 16, zlib.crc32(bytes(h[:hdr_len])) & 0xffffffff)
+        p = os.path.join(tmp, name)
+        open(p, 'wb').write(h)
+        return p
+
+    def entry(slot):
+        for i in range(struct.unpack_from('<I', raw, 416)[0]):
+            if struct.unpack_from('<I', raw, 424 + 32 * i)[0] == slot:
+                return 424 + 32 * i
+    layer_q = entry(conv.S_LAYER0 + conv.L_Q_Q)
+    for name, edit in (
+            ('dtype unknown to this reader (5)', lambda h: struct.pack_into('<I', h, layer_q + 4, 5)),
+            ('f16 table length of an f32 table', lambda h: struct.pack_into('<Q', h, layer_q + 24, 4 * 128 * 128)),
+            ('f16 table with a reader-v1 header', lambda h: struct.pack_into('<I', h, 8, 1)),
+            ('f16 table with a v2 header', lambda h: struct.pack_into('<I', h, 8, 2)),
+            ('a version newer than this reader', lambda h: struct.pack_into('<I', h, 8, 4)),
+            ('an unknown header flag', lambda h: struct.pack_into('<I', h, 420, 1)),
+            ('f16 linear layer with a scale table', lambda h: struct.pack_into('<I', h, layer_q + 4, conv.DT_Q4B16)),
+            ('f16 embedding of the wrong shape', lambda h: struct.pack_into('<I', h, entry(conv.S_DEC_EMB) + 8, CFG['vocab'] - 1))):
+        p = refile('bad16.qsel', edit)
+        try:
+            Qsel(lib, p, None, 1).close()
+            check(False, f'{name} accepted')
+        except RuntimeError:
+            pass
+    # v1 的檔頭不能含 f16；v2 的 f32 檔照舊可讀（上面 f32 孿生）。先確認重算 CRC 後的原檔本身可開。
+    p = refile('same16.qsel', lambda h: None)
+    Qsel(lib, p, None, 1).close()
+    for cut in (1, 2, 64, 4096):
+        open(os.path.join(tmp, 'cut16.qsel'), 'wb').write(raw[:-cut])
+        try:
+            Qsel(lib, os.path.join(tmp, 'cut16.qsel'), None, 1).close()
+            check(False, f'f16 file cut by {cut} bytes accepted')
+        except RuntimeError:
+            pass
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--lib', required=True)
@@ -227,6 +315,8 @@ def main():
                 check(rc == 0 and n.value == want.size and np.array_equal(out, got[0]), f'case {i}: packed (shift {shift})')
         print(f'{args.cases} random cases, largest relative difference from float64 {worst:.2e}')
         prefix_tests(args.lib, path, check)
+
+        weight_format_tests(args.lib, tmp, check)
 
         # refused inputs
         x, _ = random_inputs(rng, vocab=CFG['vocab'], n_bases=CFG['n_bases'], max_syllables=6)

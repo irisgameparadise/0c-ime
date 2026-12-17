@@ -42,7 +42,7 @@ $(BUILD)/qsel_base.o: $(SRC)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -DQSEL_VARIANT=base -c -o $@ qsel.c
 $(BUILD)/qsel_avx2.o: $(SRC)
 	@mkdir -p $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -mavx2 -mfma -DQSEL_VARIANT=avx2 -c -o $@ qsel.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -mavx2 -mfma -mf16c -DQSEL_VARIANT=avx2 -c -o $@ qsel.c
 $(BUILD)/qsel_dispatch.o: $(SRC)
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -c -o $@ qsel_dispatch.c

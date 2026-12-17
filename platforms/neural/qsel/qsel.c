@@ -50,6 +50,13 @@
 #else
 #define QSEL_AVX2 0
 #endif
+/* 半精度權重（dtype 4）：x86 用 F16C 轉換（qsel_dispatch.c 只在 CPU 有 F16C 時選 AVX2 版；
+ * 建置 AVX2 版要加 -mf16c），arm64 用 vcvt，其他用 h2f 的位元運算。 */
+#if QSEL_AVX2 && (defined(__F16C__) || defined(_MSC_VER))
+#define QSEL_F16C 1
+#else
+#define QSEL_F16C 0
+#endif
 
 /* -DQSEL_ACCELERATE (Apple): the matrix products go to Accelerate's cblas_sgemm on
  * dequantized panels of ACC_NT rows instead of the kernel below. */
@@ -66,13 +73,13 @@
 
 /* ---- file format (see qsel_convert.py) ---- */
 
-#define QSEL_VERSION 2 /* 1：手機的 q4 選字模型；2：另記模型種類（offset 20），權重可為 fp32 */
+#define QSEL_VERSION 3 /* 1：手機的 q4 選字模型；2：另記模型種類（offset 20），權重可為 fp32；3：另有 binary16 等新 dtype、offset 420 的旗標 */
 #define HDR_FIXED 424
 #define HDR_ENTRY 32
 #define MAX_LAYERS 32
 #define MAX_TENSORS (16 + MAX_LAYERS * 16)
 
-enum { DT_F32 = 1, DT_Q4B16 = 2, DT_I64 = 3 };
+enum { DT_F32 = 1, DT_Q4B16 = 2, DT_I64 = 3, DT_F16 = 4 };
 enum {
     S_EMB_NORM, S_FINAL_NORM, S_HEAD_DENSE, S_HEAD_NORM, S_DEC_EMB, S_BASE_EMB, S_TONE_EMB,
     S_TYPE_EMB, S_OUT_IDS, S_OUT_BIAS, S_OUT_Q, S_OUT_S,
@@ -97,12 +104,14 @@ enum {
 #define ATT_ROWS 16  /* query rows per attention task */
 #define VCHUNK 256   /* vocabulary rows per output task (fixed, so results do not depend on threads) */
 
-/* 線性層的權重 [n][k]：4-bit 區塊（q、s）或 fp32（f，桌面）。兩種的列都是連續的 k 個元素。 */
+/* 線性層的權重 [n][k]：4-bit 區塊（q、s）、fp32（f，桌面）或 IEEE binary16（h，桌面，dtype 4）。
+ * 三種的列都是連續的 k 個元素；同一時間只有一種指標不是 NULL。 */
 typedef struct {
     const uint8_t *q; /* [n][k/16][8]: element 2j of a block is the low nibble of byte j */
     const float *s;   /* [n][k/16] */
-    const float *f;   /* fp32 [n][k]；有 f 時 q、s 為 NULL */
+    const float *f;   /* fp32 [n][k]；有 f 時 q、s、h 為 NULL */
     int n, k;
+    const uint16_t *h; /* binary16 [n][k]，小端；有 h 時 q、s、f 為 NULL */
 } q4mat;
 
 typedef struct {
@@ -125,6 +134,7 @@ struct qsel_model {
     float eps, scale, inv_freq[64];
     const float *emb_norm, *final_norm, *head_dense, *head_norm, *dec_emb, *base_emb, *tone_emb,
         *type_emb, *out_bias;
+    const uint16_t *dec_h; /* 輸入嵌入表是 binary16 時（dec_emb 為 NULL） */
     const int64_t *out_ids;
     q4mat out;
     /* 補標點：分類頭（n_cls 類） */
@@ -306,13 +316,16 @@ static int get(const entry_t *e, int slot, int dtype, uint32_t rows, uint32_t co
     return 1;
 }
 
-/* 線性層：v1 一定是 4-bit（qslot 與 qslot+1 的 scale）；v2 也可以是 fp32 [n][k]（只用 qslot）。
+/* 線性層：v1 一定是 4-bit（qslot 與 qslot+1 的 scale）；v2 也可以是 fp32 或 binary16 [n][k]（只用 qslot）。
  * k 必須是 32 的倍數（4-bit 一次還原兩個區塊；fp32 的核心一次讀 4 個 k）。 */
 static int get_q4(const entry_t *e, int qslot, int n, int k, q4mat *w) {
     const void *q, *s;
     memset(w, 0, sizeof *w);
     if (k % 32) return 0;
-    if (e[qslot].present && e[qslot].dtype == DT_F32) {
+    if (e[qslot].present && e[qslot].dtype == DT_F16) {
+        if (!get(e, qslot, DT_F16, n, k, &q) || e[qslot + 1].present) return 0;
+        w->h = q;
+    } else if (e[qslot].present && e[qslot].dtype == DT_F32) {
         if (!get(e, qslot, DT_F32, n, k, &q) || e[qslot + 1].present) return 0;
         w->f = q;
     } else {
@@ -332,6 +345,8 @@ static int parse(qsel_model *m) {
         return QSEL_EFORMAT;
     m->kind = version == 1 ? QSEL_SELECT : (int)rd32(h + 20);
     if (m->kind != QSEL_SELECT && m->kind != QSEL_PUNCT) return QSEL_EFORMAT;
+    /* offset 420：v3 的旗標。目前沒有定義任何位元；v1、v2 這 4 bytes 本來就是保留的 0。 */
+    if (rd32(h + 420) != 0) return QSEL_EFORMAT;
     uint32_t hbytes = rd32(h + 12);
     if (hbytes < HDR_FIXED || hbytes > m->map_len) return QSEL_EFORMAT;
     /* Bound the CRC scratch allocation by the format, even for large mapped files. */
@@ -390,7 +405,8 @@ static int parse(qsel_model *m) {
         if (dtype == DT_Q4B16) {
             if (cols % 16 || len != elements / 2) return QSEL_EFORMAT;
         } else {
-            unsigned width = dtype == DT_F32 ? 4 : dtype == DT_I64 ? 8 : 0;
+            unsigned width = dtype == DT_F32 ? 4 : dtype == DT_I64 ? 8 : dtype == DT_F16 ? 2 : 0;
+            if (dtype == DT_F16 && version < 3) return QSEL_EFORMAT; /* v3 才有的 dtype：v1、v2 檔裡出現就是壞檔 */
             if (!width || elements > UINT64_MAX / width || len != elements * width) return QSEL_EFORMAT;
         }
         e[slot] = (entry_t){1, (int)dtype, rows, cols, m->data + off};
@@ -402,7 +418,11 @@ static int parse(qsel_model *m) {
     NEED(S_FINAL_NORM, DT_F32, 1, D, m->final_norm);
     NEED(S_HEAD_DENSE, DT_F32, D, D, m->head_dense);
     NEED(S_HEAD_NORM, DT_F32, 1, D, m->head_norm);
-    NEED(S_DEC_EMB, DT_F32, m->vocab, D, m->dec_emb);
+    if (get(e, S_DEC_EMB, DT_F16, m->vocab, D, &p)) {
+        m->dec_h = p;
+    } else {
+        NEED(S_DEC_EMB, DT_F32, m->vocab, D, m->dec_emb);
+    }
     NEED(S_TYPE_EMB, DT_F32, m->n_types, D, m->type_emb);
     if (select) {
         NEED(S_BASE_EMB, DT_F32, m->n_bases, D, m->base_emb);
@@ -410,16 +430,16 @@ static int parse(qsel_model *m) {
         NEED(S_OUT_IDS, DT_I64, 1, m->n_out, m->out_ids);
         NEED(S_OUT_BIAS, DT_F32, 1, m->vocab, m->out_bias);
         if (!get_q4(e, S_OUT_Q, m->vocab, D, &m->out)) return QSEL_EFORMAT;
-        if (version == 1 && m->out.f) return QSEL_EFORMAT;
+        if (version == 1 && (m->out.f || m->out.h)) return QSEL_EFORMAT;
     } else {
         /* 補標點：分類頭；沒有讀音嵌入與詞表輸出層 */
         if (!e[S_CLS2_W].present || e[S_CLS2_W].cols != (uint32_t)D) return QSEL_EFORMAT;
         m->n_cls = (int)e[S_CLS2_W].rows;
         if (m->n_cls < 2 || m->n_cls > 64) return QSEL_EFORMAT;
         if (!get(e, S_CLS1_W, DT_F32, D, D, &p)) return QSEL_EFORMAT;
-        m->cls1 = (q4mat){NULL, NULL, p, D, D};
+        m->cls1 = (q4mat){.f = p, .n = D, .k = D};
         if (!get(e, S_CLS2_W, DT_F32, m->n_cls, D, &p)) return QSEL_EFORMAT;
-        m->cls2 = (q4mat){NULL, NULL, p, m->n_cls, D};
+        m->cls2 = (q4mat){.f = p, .n = m->n_cls, .k = D};
         NEED(S_CLS1_B, DT_F32, 1, D, m->cls1_b);
         NEED(S_CLS2_B, DT_F32, 1, m->n_cls, m->cls2_b);
         for (int s = S_BASE_EMB; s <= S_TONE_EMB; s++)
@@ -441,7 +461,9 @@ static int parse(qsel_model *m) {
             !get_q4(e, b + L_V_Q, D, D, &ly->wv) || !get_q4(e, b + L_O_Q, D, D, &ly->wo) ||
             !get_q4(e, b + L_UP_Q, 2 * m->inter, D, &ly->up) || !get_q4(e, b + L_DOWN_Q, D, m->inter, &ly->down))
             return QSEL_EFORMAT;
-        if (version == 1 && (ly->wq.f || ly->wk.f || ly->wv.f || ly->wo.f || ly->up.f || ly->down.f)) return QSEL_EFORMAT;
+        if (version == 1 && (ly->wq.f || ly->wk.f || ly->wv.f || ly->wo.f || ly->up.f || ly->down.f || ly->wq.h || ly->wk.h ||
+                             ly->wv.h || ly->wo.h || ly->up.h || ly->down.h))
+            return QSEL_EFORMAT;
     }
 #undef NEED
     for (int i = 0; i < m->n_out; i++)
@@ -450,7 +472,8 @@ static int parse(qsel_model *m) {
 #ifndef _WIN32
     {
         uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
-        uintptr_t a = (uintptr_t)m->dec_emb, z = a + (uintptr_t)m->vocab * D * 4;
+        uintptr_t a = m->dec_h ? (uintptr_t)m->dec_h : (uintptr_t)m->dec_emb;
+        uintptr_t z = a + (uintptr_t)m->vocab * D * (m->dec_h ? 2 : 4);
         a = (a + pg - 1) & ~(pg - 1);
         z &= ~(pg - 1);
         if (z > a) madvise((void *)a, z - a, MADV_RANDOM);
@@ -548,9 +571,43 @@ void qsel_release_pages(qsel_model *m) {
 
 /* ---- kernels ---- */
 
+/* IEEE binary16 → binary32，不依賴硬體：正規數、次正規數、±0、±Inf、NaN（保留 payload 的高位）都精確轉換。 */
+static inline float h2f(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 31, man = h & 1023, bits;
+    if (e == 0) {
+        float v = ldexpf((float)man, -24); /* 次正規數 man × 2^-24（man < 1024 在 float 內精確） */
+        memcpy(&bits, &v, 4);
+        bits |= sign;
+    } else if (e == 31) {
+        bits = sign | 0x7f800000u | (man << 13);
+    } else {
+        bits = sign | ((e + 112) << 23) | (man << 13);
+    }
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
+/* n 個 binary16 轉成 fp32（n % 8 == 0）。F16C、NEON 與 h2f 對所有 65,536 個位元型樣的結果相同（NaN 之外
+ * 逐位元相同；硬體會把 signaling NaN 變 quiet，模型裡沒有 NaN，轉檔器也拒絕非有限值）。 */
+static void h2f_n(const uint16_t *src, float *dst, int n) {
+    int i = 0;
+#if QSEL_F16C
+    for (; i + 8 <= n; i += 8) _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(src + i))));
+#elif QSEL_NEON
+    for (; i + 4 <= n; i += 4) vst1q_f32(dst + i, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src + i))));
+#endif
+    for (; i < n; i++) dst[i] = h2f(src[i]);
+}
+
 /* Rows [n0, n0+nr) of w as fp32, row-major [nr][k]; with nr < NT, zero rows up to NT. */
 static void dequant(const q4mat *w, int n0, int nr, float *panel) {
     int kb = w->k / 16;
+    if (w->h) {
+        h2f_n(w->h + (size_t)n0 * w->k, panel, nr * w->k);
+        if (nr < NT) memset(panel + (size_t)nr * w->k, 0, (size_t)(NT - nr) * w->k * 4);
+        return;
+    }
     if (w->f) {
         memcpy(panel, w->f + (size_t)n0 * w->k, (size_t)nr * w->k * 4);
         if (nr < NT) memset(panel + (size_t)nr * w->k, 0, (size_t)(NT - nr) * w->k * 4);
@@ -1549,7 +1606,8 @@ static int forward(qsel_model *m, const qsel_inputs *in, float *scores, float *p
             const float *b = m->base_emb + (size_t)in->bases[i] * D, *t = m->tone_emb + (size_t)in->tones[i] * D;
             for (int d = 0; d < D; d++) e[d] = b[d] + t[d];
         } else {
-            memcpy(e, m->dec_emb + (size_t)in->ids[i] * D, (size_t)D * 4);
+            if (m->dec_h) h2f_n(m->dec_h + (size_t)in->ids[i] * D, e, D); /* D % 32 == 0 */
+            else memcpy(e, m->dec_emb + (size_t)in->ids[i] * D, (size_t)D * 4);
         }
         const float *te = m->type_emb + (size_t)ty * D;
         for (int d = 0; d < D; d++) e[d] += te[d];

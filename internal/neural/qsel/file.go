@@ -6,7 +6,10 @@ import (
 )
 
 // ConvertFile 轉 model.onnx，原子地寫出 out（先寫同目錄的暫存檔再改名），檔案權限 0644。
-func ConvertFile(model, out string) (Info, error) {
+func ConvertFile(model, out string) (Info, error) { return ConvertFileWith(model, out, Options{}) }
+
+// ConvertFileWith 同 ConvertFile，另帶選項。
+func ConvertFileWith(model, out string, opt Options) (Info, error) {
 	b, done, err := readModel(model)
 	if err != nil {
 		return Info{}, err
@@ -18,7 +21,7 @@ func ConvertFile(model, out string) (Info, error) {
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
-	info, err := Convert(b, f)
+	info, err := ConvertWith(b, f, opt)
 	if err == nil {
 		err = f.Sync()
 	}

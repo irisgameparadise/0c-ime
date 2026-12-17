@@ -29,7 +29,9 @@ const (
 
 const (
 	magic       = "0CQSEL1\x00"
-	version     = 2
+	version     = 2 // 預設（f32）的檔案
+	// versionNewDtype 是含新 dtype（binary16 等）的檔案；舊版讀取器在檔頭就拒絕。
+	versionNewDtype = 3
 	hdrFixed    = 424
 	hdrEntry    = 32
 	dataAlign   = 65536 // 資料段在檔案裡的位置
@@ -39,7 +41,29 @@ const (
 const (
 	dtF32 = 1
 	dtI64 = 3
+	dtF16 = 4 // IEEE binary16，小端；線性層與輸入嵌入表（也是 tied 的輸出層）可用
 )
+
+// 權重的存放方式（Options.Weights）。預設 f32：轉出的檔案與沒有這個選項時逐位元相同。
+const (
+	WeightsF32 = "f32"
+	WeightsF16 = "f16" // 線性層與輸入嵌入／輸出層存成 binary16；norm、bias、其他小表與補標點分類頭維持 fp32
+)
+
+// Options 是轉檔選項；零值等於預設（f32）。
+type Options struct {
+	Weights string
+}
+
+func (o Options) f16() (bool, error) {
+	switch o.Weights {
+	case "", WeightsF32:
+		return false, nil
+	case WeightsF16:
+		return true, nil
+	}
+	return false, fmt.Errorf("qsel: 不認得的權重格式 %q（f32、f16）", o.Weights)
+}
 
 // slot（同 qsel.c）
 const (
@@ -133,6 +157,7 @@ type tensorOut struct {
 }
 
 type conv struct {
+	f16      bool // 線性層與輸入嵌入表存 binary16
 	g        *graph
 	producer map[string]*node
 	users    map[string][]*node
@@ -225,10 +250,36 @@ func (c *conv) putF32(slot int, name string, rows, cols int) {
 	c.out = append(c.out, tensorOut{slot: slot, dtype: dtF32, rows: rows, cols: cols, size: 4 * rows * cols, data: c.f32raw(t), same: -1})
 }
 
+// putTable 放一張 fp32 初始值，f16 模式時存成 binary16（輸入嵌入表；輸出層與它共用同一段）。
+func (c *conv) putTable(slot int, name string, rows, cols int) {
+	if !c.f16 {
+		c.putF32(slot, name, rows, cols)
+		return
+	}
+	t := c.init(name)
+	need(t.size() == int64(rows*cols), "%s 大小 %d，應為 %d x %d", name, t.size(), rows, cols)
+	c.used[name] = true
+	src := c.f32raw(t)
+	c.out = append(c.out, tensorOut{slot: slot, dtype: dtF16, rows: rows, cols: cols, size: 2 * rows * cols, same: -1,
+		data: func() []byte { return halves(name, src()) }})
+}
+
 // putLinear 放 MatMul 的權重 [K,N]，轉成 [N][K]。
 func (c *conv) putLinear(slot int, name string, k, n int) {
 	src := c.f32raw(c.dims(name, int64(k), int64(n)))
 	c.used[name] = true
+	if c.f16 {
+		c.out = append(c.out, tensorOut{slot: slot, dtype: dtF16, rows: n, cols: k, size: 2 * k * n, same: -1, data: func() []byte {
+			v, w := src(), make([]uint16, k*n)
+			for i := range k {
+				for j := range n {
+					w[j*k+i] = half(name, binary.LittleEndian.Uint32(v[4*(i*n+j):]))
+				}
+			}
+			return halfBytes(w)
+		}})
+		return
+	}
 	c.out = append(c.out, tensorOut{slot: slot, dtype: dtF32, rows: n, cols: k, size: 4 * k * n, same: -1, data: func() []byte {
 		v, w := src(), make([]byte, 4*k*n)
 		for i := range k {
@@ -438,7 +489,7 @@ func (c *conv) convert() (cfg header) {
 	cfg.hidden, cfg.layers, cfg.heads, cfg.headDim, cfg.inter, cfg.vocab = wantHidden, wantLayers, wantHeads, headDim, wantInter, vocab
 	cfg.eps, cfg.scale = float32(1e-5), 0.125
 	cfg.block = 16
-	c.putF32(sDecEmb, dec.Input[0], vocab, wantHidden)
+	c.putTable(sDecEmb, dec.Input[0], vocab, wantHidden)
 
 	if cfg.kind == KindSelect {
 		// 嵌入：where(types == 1, base[bases] + tone[tones], decoder[ids]) + type[types]
@@ -527,7 +578,11 @@ func (c *conv) convert() (cfg header) {
 		}
 		fb := f32bytes(full)
 		c.out = append(c.out, tensorOut{slot: sOutBias, dtype: dtF32, rows: 1, cols: vocab, size: len(fb), data: func() []byte { return fb }, same: -1})
-		c.out = append(c.out, tensorOut{slot: sOutQ, dtype: dtF32, rows: vocab, cols: wantHidden, size: 4 * vocab * wantHidden, same: sDecEmb})
+		outBytes, outType := 4*vocab*wantHidden, dtF32
+		if c.f16 {
+			outBytes, outType = 2*vocab*wantHidden, dtF16
+		}
+		c.out = append(c.out, tensorOut{slot: sOutQ, dtype: outType, rows: vocab, cols: wantHidden, size: outBytes, same: sDecEmb})
 		lsm := c.onlyUser(out.Output[0], "LogSoftmax")
 		need(c.attrInt(lsm, "axis", -1) == -1, "log softmax 的軸")
 		// 分數：sum(log_softmax[target_node, target_ids])
@@ -637,7 +692,14 @@ type header struct {
 }
 
 // Convert 讀 model.onnx 的內容，把 qsel 檔寫到 w：先留檔頭的位置，資料段逐個張量寫出並算雜湊，最後回頭寫檔頭。
-func Convert(model []byte, w io.WriteSeeker) (info Info, err error) {
+func Convert(model []byte, w io.WriteSeeker) (Info, error) { return ConvertWith(model, w, Options{}) }
+
+// ConvertWith 同 Convert，另帶選項。同一個 model.onnx 與同一組選項永遠轉出相同的位元組。
+func ConvertWith(model []byte, w io.WriteSeeker, opt Options) (info Info, err error) {
+	f16, err := opt.f16()
+	if err != nil {
+		return info, err
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			e, ok := r.(refused)
@@ -651,7 +713,7 @@ func Convert(model []byte, w io.WriteSeeker) (info Info, err error) {
 	if err != nil {
 		return info, err
 	}
-	c := &conv{g: g, producer: map[string]*node{}, users: map[string][]*node{}, used: map[string]bool{}}
+	c := &conv{f16: f16, g: g, producer: map[string]*node{}, users: map[string][]*node{}, used: map[string]bool{}}
 	for _, n := range g.Nodes {
 		for _, o := range n.Output {
 			need(c.producer[o] == nil, "%s 有兩個來源", o)
@@ -713,10 +775,14 @@ func Convert(model []byte, w io.WriteSeeker) (info Info, err error) {
 	}
 	dataSHA := sum.Sum(nil)
 	srcSHA := sha256.Sum256(model)
+	fileVersion := version
+	if c.f16 {
+		fileVersion = versionNewDtype
+	}
 	h := make([]byte, size)
 	copy(h, magic)
 	le := binary.LittleEndian
-	le.PutUint32(h[8:], version)
+	le.PutUint32(h[8:], uint32(fileVersion))
 	le.PutUint32(h[12:], uint32(size))
 	le.PutUint32(h[20:], uint32(cfg.kind))
 	le.PutUint64(h[24:], dataAlign)

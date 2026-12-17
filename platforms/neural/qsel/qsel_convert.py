@@ -42,6 +42,7 @@ MIN_TENSOR_ALIGN = 64
 
 # dtypes in the tensor table
 DT_F32, DT_Q4B16, DT_I64 = 1, 2, 3
+DT_F16 = 4  # 只有 qsel v2；這個轉檔工具（v1）不產生，測試用它造 v2 檔
 
 # slots (keep in sync with qsel.c)
 S_EMB_NORM, S_FINAL_NORM, S_HEAD_DENSE, S_HEAD_NORM, S_DEC_EMB, S_BASE_EMB, S_TONE_EMB, \
@@ -339,7 +340,7 @@ def sha256(path):
     return h.digest()
 
 
-def header(cfg, table, data_offset, data_bytes, data_sha, graph_sha):
+def header(cfg, table, data_offset, data_bytes, data_sha, graph_sha, version=VERSION):
     inv = np.zeros(64, np.float32)
     inv[:cfg['inv_freq'].size] = cfg['inv_freq']
     body = struct.pack('<QQ32s32s', data_offset, data_bytes, data_sha, graph_sha)
@@ -351,10 +352,10 @@ def header(cfg, table, data_offset, data_bytes, data_sha, graph_sha):
     for e in table:
         body += struct.pack('<4IQQ', *e)
     size = 24 + len(body)
-    head = MAGIC + struct.pack('<IIII', VERSION, size, 0, 0)
+    head = MAGIC + struct.pack('<IIII', version, size, 0, 0)
     blob = head + body
     crc = zlib.crc32(blob) & 0xffffffff
-    return MAGIC + struct.pack('<IIII', VERSION, size, crc, 0) + body
+    return MAGIC + struct.pack('<IIII', version, size, crc, 0) + body
 
 
 def main():

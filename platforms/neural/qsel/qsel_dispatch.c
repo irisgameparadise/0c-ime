@@ -1,5 +1,6 @@
-/* x86：依 CPU 選 qsel 的一份實作（qsel_variant.h）。AVX2 與 FMA 都有、而且作業系統會保存 YMM
- * 暫存器時用 AVX2 版（qsel_avx2_*），否則用一般 C 版（qsel_base_*，x86-64 基本的 SSE2）。
+/* x86：依 CPU 選 qsel 的一份實作（qsel_variant.h）。AVX2、FMA 與 F16C 都有、而且作業系統會保存 YMM
+ * 暫存器時用 AVX2 版（qsel_avx2_*；半精度權重靠 F16C 轉換），否則用一般 C 版（qsel_base_*，x86-64 基本的 SSE2）。
+ * 有 AVX2 的 CPU 實際上都有 F16C；還是明確檢查，缺的話整個行程用一般 C 版。
  * 兩份的分數不是逐位元相同（FMA 不另外捨入、exp／erf 用向量近似），都在對 onnxruntime 的容許差內。
  * 同一個行程只用一份：handle 不能交給另一份。 */
 #include "qsel.h"
@@ -27,16 +28,19 @@ static int cpu_avx2(void) {
     __cpuid(r, 0);
     if (r[0] < 7) return 0;
     __cpuid(r, 1);
-    int fma = (r[2] >> 12) & 1, osxsave = (r[2] >> 27) & 1, avx = (r[2] >> 28) & 1;
-    if (!fma || !osxsave || !avx || (_xgetbv(0) & 6) != 6) return 0;
+    int fma = (r[2] >> 12) & 1, f16c = (r[2] >> 29) & 1, osxsave = (r[2] >> 27) & 1, avx = (r[2] >> 28) & 1;
+    if (!fma || !f16c || !osxsave || !avx || (_xgetbv(0) & 6) != 6) return 0;
     __cpuidex(r, 7, 0);
     return (r[1] >> 5) & 1;
 }
 #else
+#include <cpuid.h>
 static int cpu_avx2(void) {
     __builtin_cpu_init();
     /* __builtin_cpu_supports 已經看過 OSXSAVE 與 XCR0（作業系統有沒有保存 YMM） */
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")) return 0;
+    unsigned a, b, c, d;
+    return __get_cpuid(1, &a, &b, &c, &d) && ((c >> 29) & 1); /* CPUID.1:ECX 第 29 位是 F16C */
 }
 #endif
 
