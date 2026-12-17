@@ -60,6 +60,8 @@
 #else
 #define QSEL_F16C 0
 #endif
+static void h2f_n(const uint16_t *src, float *dst, int n);
+#include "qsel_e4.h"
 
 /* -DQSEL_ACCELERATE (Apple): the matrix products go to Accelerate's cblas_sgemm on
  * dequantized panels of ACC_NT rows instead of the kernel below. */
@@ -663,44 +665,9 @@ static void h2f_n(const uint16_t *src, float *dst, int n) {
 #endif
 }
 
-/* E4B11 的一列（k 個值）→ fp32。每塊 64 個值：1 位元組位寬 w；w<16：f16 尺度（2 位元組）＋ 64 個 w 位元的碼
- * （由低位元起連續），值＝(碼−L)·尺度，L＝2^(w−1)−1；w＝16：64 個原樣的 f16。乘積在 fp32 內精確（|碼−L|≤2047、
- * 尺度為 f16），所以任何實作的結果都逐位元相同。壞檔（位寬不合法、塊超出列、碼超過 2L、尺度非有限）不會越界讀：
- * 那一塊一律還原成 0，其後的塊也不再解（列偏移已保證列落在檔內）。 */
+/* E4B11 的一列。本體在 qsel_e4.h（純 C，arm64 的乘積用 vcvt＋vmul）。AVX2 的 w＝16 仍走 h2f_n。 */
 static void e4_row(const uint8_t *p, const uint8_t *end, int k, float *o) {
-    int g = 0;
-    for (; g < k / 64; g++, o += 64) {
-        if (p >= end) break;
-        int w = *p++;
-        if (w == 16) {
-            if (end - p < 128) { p = end; break; }
-            uint16_t t[64];
-            memcpy(t, p, 128); /* p 不一定對齊 */
-            h2f_n(t, o, 64);
-            p += 128;
-            continue;
-        }
-        if (w < 2 || w > 12 || end - p < 2 + 8 * w) { p = end; break; }
-        uint16_t sh;
-        memcpy(&sh, p, 2);
-        float s = qsel_f16_to_f32_scalar(sh);
-        p += 2;
-        if (!isfinite(s)) { p = end; break; }
-        const int L = (1 << (w - 1)) - 1;
-        const uint32_t mask = (1u << w) - 1;
-        uint64_t acc = 0;
-        int nb = 0, bad = 0;
-        for (int i = 0; i < 64; i++) {
-            while (nb < w) { acc |= (uint64_t)*p++ << nb; nb += 8; }
-            int c = (int)(acc & mask);
-            acc >>= w;
-            nb -= w;
-            bad |= c > 2 * L;
-            o[i] = (float)(c - L) * s;
-        }
-        if (bad) { memset(o, 0, 64 * sizeof *o); p = end; g++; o += 64; break; }
-    }
-    if (g < k / 64) memset(o, 0, (size_t)(k - g * 64) * sizeof *o);
+    qsel_e4_row(p, end, k, o);
 }
 
 /* Rows [n0, n0+nr) of w as fp32, row-major [nr][k]; with nr < NT, zero rows up to NT. */
