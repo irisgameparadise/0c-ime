@@ -237,7 +237,7 @@ def weight_format_tests(lib, tmp, check):
             ('f16 table with a reader-v1 header', lambda h: struct.pack_into('<I', h, 8, 1)),
             ('f16 table with a v2 header', lambda h: struct.pack_into('<I', h, 8, 2)),
             ('a version newer than this reader', lambda h: struct.pack_into('<I', h, 8, 4)),
-            ('an unknown header flag', lambda h: struct.pack_into('<I', h, 420, 1)),
+            ('an unknown header flag', lambda h: struct.pack_into('<I', h, 420, 2)),
             ('f16 linear layer with a scale table', lambda h: struct.pack_into('<I', h, layer_q + 4, conv.DT_Q4B16)),
             ('f16 embedding of the wrong shape', lambda h: struct.pack_into('<I', h, entry(conv.S_DEC_EMB) + 8, CFG['vocab'] - 1))):
         p = refile('bad16.qsel', edit)
