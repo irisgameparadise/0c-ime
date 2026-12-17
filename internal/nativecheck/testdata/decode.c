@@ -425,6 +425,17 @@ static void certreq(const char *path, const zc_rerank_options *opt) {
         double margin=len==1 ? opt->text_margin : opt->margin;
         ++n;
         double lo[ZC_SEQ_CANDIDATES], hi[ZC_SEQ_CANDIDATES], ex[ZC_SEQ_CANDIDATES];
+        // ZUIN_TEST_GAP_OFFSET=δ：把首選的路徑分數平移，使最佳挑戰者的融合差＝門檻+δ（貼近門檻的合成題，與 rerank.c 的測試鉤子相同）。
+        if (getenv("ZUIN_TEST_GAP_OFFSET")) {
+            double e0[ZC_SEQ_CANDIDATES], gbest=-INFINITY;
+            if (zc_score_sequence(&opt->model,&q,e0)) {
+                for (size_t k=1; k<q.count; ++k) {
+                    double v=rows[k].path.score+weight*e0[k]-(rows[0].path.score+weight*e0[0]);
+                    if (v>gbest) gbest=v;
+                }
+                rows[0].path.score+=gbest-(margin+atof(getenv("ZUIN_TEST_GAP_OFFSET")));
+            }
+        }
         bool certified=false;
         zc_cert_result res={0};
         if (opt->model.bounds && zc_score_sequence_bounds(&opt->model,&q,lo,hi)) {
@@ -442,11 +453,27 @@ static void certreq(const char *path, const zc_rerank_options *opt) {
         if (certified && getenv("ZUIN_TEST_CERTREQ_NOCHECK")) { yyjson_doc_free(rm); continue; }
         bool have=zc_score_sequence(&opt->model,&q,ex);
         if (!have) { ++scorefail; yyjson_doc_free(rm); continue; }
+        // 精確路徑的最終輸出：首選、提示（有提示時含第二名）。認證路徑照 rerank.c 的 certify() 組出同樣的輸出再比對。
+        zc_decision d=zc_decide(rows,q.count,ex,weight,margin,NULL);
+        bool ehint=opt->hint_gap>0 && d.second!=SIZE_MAX && d.gap<opt->hint_gap;
+        if (ehint) for (size_t j=0; j<rows[d.second].path.count; ++j) if (segments[d.second][j].entry.correction || segments[d.second][j].partial) ehint=false;
         if (certified) {
-            zc_decision d=zc_decide(rows,q.count,ex,weight,margin,NULL);
-            bool hint=opt->hint_gap>0 && d.second!=SIZE_MAX && d.gap<opt->hint_gap;
-            if (hint) { bool s=true; for (size_t j=0; j<rows[d.second].path.count; ++j) if (segments[d.second][j].entry.correction || segments[d.second][j].partial) s=false; hint=s; }
-            if (d.winner!=res.winner || hint!=res.hint) ++diff;
+            zc_decision c={res.winner,res.hint ? res.second : SIZE_MAX,0};
+            if (!res.hint_exact) {
+                double mid[ZC_SEQ_CANDIDATES];
+                bool dead[ZC_SEQ_CANDIDATES]={0}, z2[ZC_SEQ_CANDIDATES]={0};
+                zc_cert_state st2[ZC_SEQ_CANDIDATES];
+                zc_cert_states(q.count,lo,hi,weight,z2,z2,st2);
+                for (size_t k=0; k<q.count; ++k) mid[k]=lo[k]/2+hi[k]/2;
+                for (size_t k=1; k<q.count; ++k) dead[k]=st2[k]==ZC_CERT_DEAD || (st2[k]==ZC_CERT_UNKNOWN && weight*(mid[k]-mid[0])<=10);
+                zc_decision est=zc_decide(rows,q.count,mid,weight,margin,dead);
+                c.second=est.second;
+                c.gap=est.gap;
+            }
+            bool chint=opt->hint_gap>0 && c.second!=SIZE_MAX && c.gap<opt->hint_gap;
+            if (chint) for (size_t j=0; j<rows[c.second].path.count; ++j) if (segments[c.second][j].entry.correction || segments[c.second][j].partial) chint=false;
+            if (res.hint_exact) chint=res.hint;
+            if (c.winner!=d.winner || chint!=ehint || (ehint && c.second!=d.second)) ++diff;
         }
         yyjson_doc_free(rm);
     }
