@@ -39,6 +39,8 @@ void zc_capture_request(void *host, const zc_seq_request *q) {
     doc *d=capture->d;
     value *v=yyjson_mut_obj(d);
     if (!v || !yyjson_mut_obj_add_bool(d,v,"allow_partial",q->allow_partial)) return;
+    // 只有 fresh 帶 context 時 q->context 才非空；預設輸出不變。
+    if (q->context && *q->context && !yyjson_mut_obj_add_strcpy(d,v,"context",q->context)) return;
     value *reading=yyjson_mut_obj_add_arr(d,v,"reading");
     if (!reading) return;
     for (size_t i=0; i<q->length; ++i)

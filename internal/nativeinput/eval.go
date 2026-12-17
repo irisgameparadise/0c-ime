@@ -12,8 +12,9 @@ import (
 // Evaluator 在同一個 C 行程裡逐例重播。第一個失敗後停止送出請求，
 // 呼叫端在採計每一段結果之前檢查 Err。
 type Evaluator struct {
-	input *Input
-	err   error
+	input   *Input
+	err     error
+	context bool // FreshCaptureContext 之後，逐鍵請求宣告外殼可確認前文
 }
 
 func OpenEvaluator(server, data string) (*Evaluator, error) {
@@ -38,21 +39,28 @@ func (e *Evaluator) Err() error         { return e.err }
 
 // Fresh 清除上一例的文件前文、組字、學習及撤銷紀錄，保留系統詞庫。
 func (e *Evaluator) Fresh(weight float64) error {
-	return e.fresh(weight, false, false)
+	return e.fresh(weight, false, false, false)
 }
 
 // FreshCapture 使用資料包的前文權重，觀察重排請求，不載入模型或改選。
 func (e *Evaluator) FreshCapture(partial bool) error {
 	weight, _ := e.DocumentWeight()
-	return e.fresh(weight, true, partial)
+	return e.fresh(weight, true, partial, false)
 }
 
-func (e *Evaluator) fresh(weight float64, capture, partial bool) error {
+// FreshCaptureContext 同 FreshCapture，並讓請求帶引擎已確認的前文（最多 64 字）。
+func (e *Evaluator) FreshCaptureContext(partial bool) error {
+	weight, _ := e.DocumentWeight()
+	return e.fresh(weight, true, partial, true)
+}
+
+func (e *Evaluator) fresh(weight float64, capture, partial, context bool) error {
 	if e.err != nil {
 		return e.err
 	}
+	e.context = context
 	var reply struct{ Ready, Capture bool }
-	e.err = e.input.exchange(map[string]any{"op": "fresh", "weight": weight, "capture": capture, "partial": partial}, &reply)
+	e.err = e.input.exchange(map[string]any{"op": "fresh", "weight": weight, "capture": capture, "partial": partial, "context": context}, &reply)
 	if e.err == nil && !reply.Ready {
 		e.err = errors.New("無法重建評測輸入框")
 	}
@@ -97,6 +105,7 @@ func (e *Evaluator) Type(ys []zhuyin.Syllable) (snap proto.Snapshot) {
 type RankingRequest struct {
 	AllowPartial bool              `json:"allow_partial,omitempty"`
 	Revision     int               `json:"revision"`
+	Context      string            `json:"context,omitempty"`
 	Reading      []zhuyin.Syllable `json:"reading"`
 	Candidates   []Hypothesis      `json:"candidates"`
 }
@@ -113,7 +122,7 @@ func (e *Evaluator) CaptureSyllable(y zhuyin.Syllable) (proto.Snapshot, *Ranking
 			Snapshot *proto.Snapshot
 			Ranking  *RankingRequest
 		}
-		e.err = e.input.exchange(proto.Request{Type: proto.Key, Key: string(k)}, &reply)
+		e.err = e.input.exchange(proto.Request{Type: proto.Key, Key: string(k), ContextEnabled: e.context}, &reply)
 		if e.err != nil {
 			break
 		}

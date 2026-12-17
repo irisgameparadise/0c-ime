@@ -251,7 +251,8 @@ static bool fresh(console *c, field *obj) {
     }
     if (enabled(obj,"capture")) {
         c->rank=(zc_rerank_options){.model={.host=&c->capture,.allow_partial=enabled(obj,"partial")},
-                                   .observe=zc_capture_request};
+                                   .observe=zc_capture_request,
+                                   .context_runes=enabled(obj,"context") ? ZC_SEQ_CONTEXT : 0};
         options.rerank=&c->rank;
     }
     c->session=zc_session_new(c->model,zc_data_lm(c->data),options);
