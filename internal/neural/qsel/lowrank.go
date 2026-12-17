@@ -376,3 +376,89 @@ func (lr *LowRank) Row(v int) []uint16 {
 	}
 	return lr.Hot[int(m)*lr.D : (int(m)+1)*lr.D]
 }
+
+// LRTAB 版面（lowrank-format.md）：槽 528＝LRTAB（dtype 7，shape [1][位元組數]，不含冷列），槽 529＝COLD（dtype 8，[nCold][D]，冷尾段）。
+const (
+	lrtabHdr       = 256
+	lrChunkRows    = 8 // 冷列每 8 列（D=512 時 8 KiB）一個 SHA-256：讀一列只讀並驗一塊
+	lrtabSections  = 8
+	lrtabVersion   = 1
+	lrSecMu        = 0
+	lrSecQ         = 1
+	lrSecCoef      = 2
+	lrSecRho       = 3
+	lrSecTau       = 4
+	lrSecRowMap    = 5
+	lrSecChunkHash = 6
+	lrSecHot       = 7
+)
+
+func lrAlign(n int) int { return (n + 63) &^ 63 }
+
+// ColdBytes 是 COLD 張量的資料（冷列 f16、小端）。
+func (lr *LowRank) ColdBytes() []byte { return halfLE(lr.Cold) }
+
+func halfLE(v []uint16) []byte {
+	b := make([]byte, 2*len(v))
+	for i, x := range v {
+		binary.LittleEndian.PutUint16(b[2*i:], x)
+	}
+	return b
+}
+
+// MarshalLRTAB 寫出 LRTAB 張量（熱段，進整份 SHA）。冷列的分塊雜湊表在裡面。
+func (lr *LowRank) MarshalLRTAB() []byte {
+	D, K := lr.D, lr.K
+	nCold := lr.NCold()
+	nChunks := (nCold + lrChunkRows - 1) / lrChunkRows
+	cold := lr.ColdBytes()
+	sizes := [lrtabSections]int{4 * D, 4 * K * D, 2 * nCold * K, 2 * nCold, 2 * nCold, 4 * lr.V, 32 * nChunks, 2 * lr.NHot() * D}
+	offs := [lrtabSections]int{}
+	pos := lrtabHdr
+	for i, s := range sizes {
+		offs[i] = pos
+		pos = lrAlign(pos + s)
+	}
+	b := make([]byte, pos)
+	le := binary.LittleEndian
+	copy(b, "QLR1")
+	le.PutUint32(b[8:], lrtabVersion)
+	le.PutUint32(b[12:], uint32(lr.V))
+	le.PutUint32(b[16:], uint32(D))
+	le.PutUint32(b[20:], uint32(K))
+	le.PutUint32(b[24:], uint32(lr.NHot()))
+	le.PutUint32(b[28:], uint32(nCold))
+	le.PutUint32(b[32:], lrChunkRows)
+	for i, f := range []float32{lr.M, lr.F, lr.Cmax, lr.Wmax} {
+		le.PutUint32(b[40+4*i:], math.Float32bits(f))
+	}
+	copy(b[56:], lr.BaseSHA[:])
+	le.PutUint32(b[88:], lr.BaseCRC)
+	for i := range sizes {
+		le.PutUint64(b[96+16*i:], uint64(offs[i]))
+		le.PutUint64(b[96+16*i+8:], uint64(sizes[i]))
+	}
+	for j, x := range lr.Mu {
+		le.PutUint32(b[offs[lrSecMu]+4*j:], math.Float32bits(x))
+	}
+	for j, x := range lr.Q {
+		le.PutUint32(b[offs[lrSecQ]+4*j:], math.Float32bits(x))
+	}
+	copy(b[offs[lrSecCoef]:], halfLE(lr.Coef))
+	copy(b[offs[lrSecRho]:], halfLE(lr.Rho))
+	copy(b[offs[lrSecTau]:], halfLE(lr.Tau))
+	for v, m := range lr.RowMap {
+		le.PutUint32(b[offs[lrSecRowMap]+4*v:], m)
+	}
+	rowBytes := 2 * D
+	for c := 0; c < nChunks; c++ {
+		end := (c + 1) * lrChunkRows * rowBytes
+		if end > len(cold) {
+			end = len(cold)
+		}
+		s := sha256.Sum256(cold[c*lrChunkRows*rowBytes : end])
+		copy(b[offs[lrSecChunkHash]+32*c:], s[:])
+	}
+	copy(b[offs[lrSecHot]:], halfLE(lr.Hot))
+	return b
+}

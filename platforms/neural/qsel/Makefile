@@ -31,7 +31,7 @@ else
 QSEL_OBJS = $(BUILD)/qsel.o
 endif
 
-.PHONY: all test test-asan fuzz bench android parity clean
+.PHONY: all test test-asan fuzz bench android parity clean lowrank-test
 all: $(BUILD)/libqsel.so $(BUILD)/qsel_bench $(BUILD)/0c-neural
 
 $(BUILD)/qsel.o: $(SRC)
@@ -67,6 +67,15 @@ $(BUILD)/qsel_sizes_test: qsel_sizes_test.c $(SRC)
 $(BUILD)/qsel_disk_test: qsel_disk_test.c qsel_disk.c qsel_disk.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -UNDEBUG -o $@ qsel_disk_test.c
+
+# 低秩輸出表（qsel_lowrank.c）：Go 轉檔器寫出小表的 LRTAB／COLD 與對照資料，C 端讀回並驗區間（需要 go）。
+$(BUILD)/qsel_lowrank_test: qsel_lowrank_test.c qsel_lowrank.c qsel_lowrank.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -UNDEBUG -o $@ qsel_lowrank_test.c -lm
+lowrank-test: $(BUILD)/qsel_lowrank_test
+	rm -rf $(BUILD)/lr_fixture && mkdir -p $(BUILD)/lr_fixture
+	cd ../../.. && QSEL_LR_FIXTURE=$(abspath $(BUILD))/lr_fixture go test ./internal/neural/qsel -run LowRankFixture -count=1
+	$(BUILD)/qsel_lowrank_test $(BUILD)/lr_fixture
 
 $(BUILD)/qsel_bench: qsel_bench.c $(QSEL_OBJS)
 	$(CC) $(CFLAGS) -o $@ qsel_bench.c $(QSEL_OBJS) $(LDLIBS)

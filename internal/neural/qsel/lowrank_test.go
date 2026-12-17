@@ -1,8 +1,12 @@
 package qsel
 
 import (
+	"encoding/binary"
+	"fmt"
 	"math"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -198,5 +202,45 @@ func TestLowRankRejectsNonF16(t *testing.T) {
 	w[5] = float32(math.Inf(1))
 	if _, err := BuildLowRank(w, 4, 8, LowRankOptions{K: 2}); err == nil {
 		t.Fatal("Inf accepted")
+	}
+}
+
+// TestLowRankFixture 把一份小表的 LRTAB／COLD 與對照資料寫到 $QSEL_LR_FIXTURE，給 C 測試（qsel_lowrank_test.c）讀。
+func TestLowRankFixture(t *testing.T) {
+	dir := os.Getenv("QSEL_LR_FIXTURE")
+	if dir == "" {
+		t.Skip("QSEL_LR_FIXTURE not set")
+	}
+	const V, D, K, N = 700, 64, 8, 40
+	w := lrTestTable(V, D, K, 0.02, 21)
+	lr, err := BuildLowRank(w, V, D, LowRankOptions{K: K, HotRho: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lr.NCold() < 100 || lr.NHot() < 100 {
+		t.Fatalf("fixture needs both kinds: %d hot %d cold", lr.NHot(), lr.NCold())
+	}
+	rng := rand.New(rand.NewSource(5))
+	h := make([]byte, 4*N*D)
+	for i := 0; i < N*D; i++ {
+		v := float32(rng.NormFloat64() * math.Exp(rng.NormFloat64()))
+		binary.LittleEndian.PutUint32(h[4*i:], math.Float32bits(v))
+	}
+	bias := make([]byte, 4*V)
+	for i := 0; i < V; i++ {
+		binary.LittleEndian.PutUint32(bias[4*i:], math.Float32bits(float32(rng.NormFloat64()*3)))
+	}
+	full := make([]uint16, V*D)
+	for i, x := range w {
+		full[i], _ = f16Near(float64(x))
+	}
+	files := map[string][]byte{
+		"lrtab.bin": lr.MarshalLRTAB(), "cold.bin": lr.ColdBytes(), "h.f32": h, "bias.f32": bias, "wfull.f16": halfLE(full),
+		"meta.txt": []byte(fmt.Sprintf("%d %d %d %d %d %d\n", V, D, K, lr.NHot(), lr.NCold(), N)),
+	}
+	for name, b := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
