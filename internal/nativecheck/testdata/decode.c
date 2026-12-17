@@ -353,7 +353,8 @@ static size_t rank_score(void *host, const void *packed, size_t bytes, float *sc
 }
 
 typedef struct { zc_worker *worker; int *calls; } score_probe;
-static int bounds_calls;
+static int bounds_calls, bounds_distinct;
+static uint64_t bounds_seen[256];
 static size_t score_pack(void *host, const void *packed, size_t bytes, float *scores, size_t rows) {
     score_probe *p=host;
     zc_worker_begin(p->worker,getenv("ZUIN_TEST_DEADLINE_MS") ? (unsigned)atoi(getenv("ZUIN_TEST_DEADLINE_MS")) : 100);
@@ -367,6 +368,11 @@ static size_t bounds_pack(void *host, const void *packed, size_t bytes, float *l
     score_probe *p=host;
     zc_worker_begin(p->worker,getenv("ZUIN_TEST_DEADLINE_MS") ? (unsigned)atoi(getenv("ZUIN_TEST_DEADLINE_MS")) : 100);
     ++bounds_calls;
+    uint64_t h=1469598103934665603ull;
+    for (size_t i=0; i<bytes; ++i) h=(h^((const unsigned char *)packed)[i])*1099511628211ull;
+    bool seen=false;
+    for (int i=0; i<bounds_distinct && !seen; ++i) seen=bounds_seen[i]==h;
+    if (!seen && bounds_distinct<256) bounds_seen[bounds_distinct++]=h;
     return zc_worker_score_bounds(p->worker,packed,bytes,lo,hi,rows);
 }
 
@@ -724,7 +730,7 @@ int run_driver(int argc, char **argv) {
         } else if (!strcmp(line,"scored_variant")) {
             printf("%d\n",ranker.scored_variant);
         } else if (!strcmp(line,"bounds_calls")) {
-            printf("%d\n",bounds_calls);
+            printf("%d,%d\n",bounds_calls,bounds_distinct);
         } else if (!strcmp(line,"calls")) {
             printf("%d\n",calls);
         } else if (!strcmp(line,"nine_rank")) {
