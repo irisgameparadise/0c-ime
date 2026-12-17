@@ -63,11 +63,17 @@ $(BUILD)/qsel_sizes_test: qsel_sizes_test.c $(SRC)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -D_FILE_OFFSET_BITS=64 -UNDEBUG -o $@ qsel_sizes_test.c $(LDLIBS)
 
+# 碟型判斷（qsel_disk.c）：QSEL_DISK 覆寫、假的 sysfs 樹、真機探測。
+$(BUILD)/qsel_disk_test: qsel_disk_test.c qsel_disk.c qsel_disk.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -UNDEBUG -o $@ qsel_disk_test.c
+
 $(BUILD)/qsel_bench: qsel_bench.c $(QSEL_OBJS)
 	$(CC) $(CFLAGS) -o $@ qsel_bench.c $(QSEL_OBJS) $(LDLIBS)
 
-test: $(BUILD)/libqsel.so $(BUILD)/qsel_sizes_test
+test: $(BUILD)/libqsel.so $(BUILD)/qsel_sizes_test $(BUILD)/qsel_disk_test
 	$(BUILD)/qsel_sizes_test
+	rm -rf $(BUILD)/disk_fake && mkdir -p $(BUILD)/disk_fake && $(BUILD)/qsel_disk_test $(BUILD)/disk_fake
 	$(PY) -I qsel_test.py --lib $(BUILD)/libqsel.so
 ifneq ($(filter x86_64-%,$(ARCH)),)
 	QSEL_NO_AVX2=1 $(PY) -I qsel_test.py --lib $(BUILD)/libqsel.so
