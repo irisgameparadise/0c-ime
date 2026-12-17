@@ -32,7 +32,7 @@ CFG = dict(hidden=128, layers=2, heads=2, head_dim=64, inter=96, vocab=301, n_ba
 
 
 def build(path, seed=1, fmt='q4'):
-    """隨機小模型。fmt：q4（v1，4-bit 權重）；f16（v2，線性層與輸入嵌入／輸出層為 binary16，輸出層與輸入嵌入共用同一段）；
+    """隨機小模型。fmt：q4（v1，4-bit 權重）；f16（v3，線性層與輸入嵌入／輸出層為 binary16，輸出層與輸入嵌入共用同一段）；
     f32（v2，f32，權重值與 f16 版逐值相同：同一個種子下是 f16 版的 f32 孿生，分數必須逐位元相同）。"""
     rng = np.random.default_rng(seed)
     D, I, V = CFG['hidden'], CFG['inter'], CFG['vocab']
