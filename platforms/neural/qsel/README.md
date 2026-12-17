@@ -123,3 +123,13 @@ const char *qsel_strerror(int code);
 - 遮罩外的注意力不算（onnxruntime 加上 float32 最小值後 exp 為 0，結果相同）；整列都遮掉時照 onnxruntime 平均所有位置。
 - arm64 的 exp 與 erf 用向量近似（exp 1.4 ulp 內、erf 1.8e-7 內），GELU 的誤差和 libm 相同等級；其他平台用 libm。
 - 結果與執行緒數無關；onnxruntime 也是如此。
+
+## 四種權重格式的重現腳本
+
+`formats_repro.py` 一次做完轉檔（f32、f16、f16＋低秩、E4B11、E4B11＋低秩）、對 f32 的逐題比對（`qsel_weights_check.py`）、單執行緒量速（`qsel_bench`）與檔案大小，最後印彙總表：
+
+```
+python3 -I platforms/neural/qsel/formats_repro.py --model <model.onnx> --work build/formats
+```
+
+不給 `--e4-pack` 時用 `e4-calib/` 的輸入重跑 E4 權重包（`qsel_e4_calib.py`、`qsel_e4_quant.py`）。需要 go、C 編譯器、python3、numpy；量速與重跑 E4 另需 onnx、onnxruntime。`--steps convert,build,check,bench,size` 可只跑其中幾步。只用隨機合法請求，不含真人輸入。
