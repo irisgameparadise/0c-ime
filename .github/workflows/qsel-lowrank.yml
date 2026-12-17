@@ -1,0 +1,60 @@
+# Low-rank output tables (qsel -lowrank): tests, disk-type probe, and the exp/log error constants for each target.
+# The constants that qsel_cert_consts.c measures (about three minutes) go into qsel_cert_consts.h; until a target
+# has an entry there, qsel_score_bounds returns (-inf, +inf) on it and the exact path is used, which stays correct.
+name: qsel low-rank
+
+on:
+  pull_request:
+    paths:
+      - platforms/neural/qsel/**
+      - internal/neural/qsel/**
+      - .github/workflows/qsel-lowrank.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qsel-lowrank-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lowrank:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Install the C toolchain and NumPy
+        run: sudo apt-get update && sudo apt-get install -y build-essential python3-numpy
+      - name: Go converter tests
+        run: go test ./internal/neural/qsel
+      - name: qsel tests (AVX2 and base paths)
+        run: make -C platforms/neural/qsel test
+      - name: Interval inclusion against the Go fixtures
+        run: make -C platforms/neural/qsel lowrank-test
+      - name: Measure the exp/log constants of this target
+        working-directory: platforms/neural/qsel
+        run: |
+          mkdir -p build
+          if [ "$(uname -m)" = x86_64 ]; then
+            cc -O3 -std=c11 -DQSEL_VARIANT=base qsel_cert_consts.c -o build/cc_base -lm -lpthread
+            cc -O3 -std=c11 -mavx2 -mfma -mf16c -DQSEL_VARIANT=avx2 qsel_cert_consts.c -o build/cc_avx2 -lm -lpthread
+            build/cc_base | tee build/cert_consts_base.txt
+            build/cc_avx2 | tee build/cert_consts_avx2.txt
+          else
+            cc -O3 -std=c11 -DQSEL_VARIANT=neon qsel_cert_consts.c -o build/cc_neon -lm -lpthread
+            build/cc_neon | tee build/cert_consts_neon.txt
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qsel-cert-consts-${{ matrix.runner }}
+          path: platforms/neural/qsel/build/cert_consts_*.txt
