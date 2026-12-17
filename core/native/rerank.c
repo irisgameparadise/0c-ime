@@ -10,6 +10,7 @@ enum { TOP=8, CACHE_LIMIT=128, TEXT_BYTES=4*ZC_SEQ_MAX };
 #ifdef QSEL_TEST_HOOKS
 // 測試建置專用的計數器；正式建置不編入。
 unsigned long zc_test_score_hits, zc_test_score_misses, zc_test_cert_ok, zc_test_cert_fail;
+unsigned long zc_test_check_runs, zc_test_check_diff, zc_test_veto_diff;
 #define TEST_COUNT(x) (++(x))
 #else
 #define TEST_COUNT(x) ((void)0)
@@ -196,8 +197,8 @@ static bool encodable(const zc_vocab *v, const char *word) {
 
 // 已手選的多字詞不換成從未選過的寫法。若首選靠長期讀音習慣才勝出，
 // 神經分差大於 10 時可以改選。語境更正只比較總成本，跨分詞逐字對齊。
-static void veto(zc_decoder *d, const zc_syllable *ys, size_t n, zc_ranked *rows, size_t count,
-                 const double *scores, double weight, bool *blocked) {
+static void veto_once(zc_decoder *d, const zc_syllable *ys, size_t n, zc_ranked *rows, size_t count,
+                      const double *scores, double weight, bool *blocked) {
     const zc_personal *p=d->personal;
     zc_entry full[ZC_SEQ_CANDIDATES];
     for (size_t i=0; i<count; ++i) full[i]=text(rows[i].text);
@@ -242,6 +243,24 @@ static void veto(zc_decoder *d, const zc_syllable *ys, size_t n, zc_ranked *rows
         }
     }
 }
+
+#ifdef QSEL_TEST_HOOKS
+// 測試建置專用：ZUIN_TEST_VETO_REPEAT=N 時多呼叫 N-1 次，輸出須與第一次逐位元相同（冪等）。
+static void veto(zc_decoder *d, const zc_syllable *ys, size_t n, zc_ranked *rows, size_t count,
+                 const double *scores, double weight, bool *blocked) {
+    veto_once(d,ys,n,rows,count,scores,weight,blocked);
+    const char *e=getenv("ZUIN_TEST_VETO_REPEAT");
+    for (int k=1; e && k<atoi(e); ++k) {
+        bool again[ZC_SEQ_CANDIDATES];
+        memcpy(again,blocked,sizeof again);
+        for (size_t i=1; i<count; ++i) again[i]=false;
+        veto_once(d,ys,n,rows,count,scores,weight,again);
+        if (memcmp(again,blocked,sizeof again)) ++zc_test_veto_diff;
+    }
+}
+#else
+#define veto veto_once
+#endif
 
 static bool matches_display(const zc_path *path, const char *word) {
     size_t left=strlen(word);
@@ -323,6 +342,23 @@ static bool certify(zc_ranking *r, const zc_rerank_options *opt, zc_decoder *d, 
         return false;
     }
     TEST_COUNT(zc_test_cert_ok);
+#ifdef QSEL_TEST_HOOKS
+    // 測試建置專用：ZUIN_TEST_CERT_CHECK=1 時另以精確分數（不經快取）重算決策並對照。
+    if (getenv("ZUIN_TEST_CERT_CHECK")) {
+        double ex[ZC_SEQ_CANDIDATES];
+        bool bl[ZC_SEQ_CANDIDATES]={0};
+        ++zc_test_check_runs;
+        if (zc_score_sequence(&opt->model,q,ex)) {
+            veto(d,input,n,rows,kept,ex,weight,bl);
+            if (spelling_blocks(d,rows,kept,mask,spellings,rule,bl)) {
+                zc_decision e=zc_decide(candidates,kept,ex,weight,margin,bl);
+                bool eh=last && opt->hint_gap>0 && e.second!=SIZE_MAX && e.gap<opt->hint_gap && supported(rows+e.second,false);
+                bool ch=res.hint;
+                if (e.winner!=res.winner || (!first_only && (eh!=ch || (eh && e.second!=res.second)))) ++zc_test_check_diff;
+            } else ++zc_test_check_diff;
+        } else ++zc_test_check_diff;
+    }
+#endif
     *decision=(zc_decision){res.winner,res.hint ? res.second : SIZE_MAX,0};
     if (!res.hint_exact) {
         double mid[ZC_SEQ_CANDIDATES];
@@ -420,6 +456,20 @@ void zc_rerank(zc_ranking *r, const zc_rerank_options *opt, zc_decoder *d,
         weight=fmin(weight,0.5);
     double margin=n==1 ? opt->text_margin : opt->margin;
     bool spelling_rule=abbreviated || (nine && !spellings);
+#ifdef QSEL_TEST_HOOKS
+    // 測試建置專用：ZUIN_TEST_GAP_OFFSET=δ 把首選的路徑分數平移，使最佳挑戰者的融合差等於 門檻+δ，製造貼近門檻的請求。
+    if (getenv("ZUIN_TEST_GAP_OFFSET") && n>1) {
+        double ex[ZC_SEQ_CANDIDATES];
+        if (zc_score_sequence(&opt->model,&q,ex)) {
+            double g=-INFINITY;
+            for (size_t i=1; i<kept; ++i) {
+                double v=candidates[i].path.score+weight*ex[i]-(candidates[0].path.score+weight*ex[0]);
+                if (v>g) g=v;
+            }
+            candidates[0].path.score+=g-(margin+atof(getenv("ZUIN_TEST_GAP_OFFSET")));
+        }
+    }
+#endif
     zc_decision decision;
     if (!certify(r,opt,d,input,n,rows,kept,&q,candidates,weight,margin,last,mask,spellings,spelling_rule,&decision)) {
         double scores[ZC_SEQ_CANDIDATES];
