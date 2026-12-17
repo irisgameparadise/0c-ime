@@ -17,9 +17,13 @@ typedef struct {
 } qsel_cert_entry;
 
 static const qsel_cert_entry qsel_cert_table[] = {
-    /* x86-64, gcc 16.1.0 (MinGW-w64, msvcrt libm), -O3; measured by qsel_cert_consts.c */
-    {"base", 0x280676048db6ea2full, 5.959911e-08, 5.959911e-08, 4.768372e-07, "measured"},
-    {"avx2", 0x99c5f368ed9e6ec2ull, 8.399328e-08, 5.959911e-08, 4.768372e-07, "measured"},
+    /* x86-64, gcc 16.1.0 (MinGW-w64, msvcrt libm), -O3, and Ubuntu 24.04 gcc/glibc x86-64 and aarch64 (CI runners), -O3,
+     * measured by qsel_cert_consts.c.  The signature does not tell these libms apart (the 4096 fixed inputs give the same
+     * values), but their logf error differs (4.768e-07 on msvcrt, 4.791e-07 on glibc); every entry therefore carries the
+     * largest e_logf measured on any of them, which is safe for each. */
+    {"base", 0x280676048db6ea2full, 5.959911e-08, 5.959911e-08, 4.791486e-07, "measured"},
+    {"avx2", 0x99c5f368ed9e6ec2ull, 8.399328e-08, 5.959911e-08, 4.791486e-07, "measured"},
+    {"plain", 0x99c5f368ed9e6ec2ull, 8.399328e-08, 5.959911e-08, 4.791486e-07, "measured"},
     {"", 0, 0, 0, 0, ""},
 };
 #endif

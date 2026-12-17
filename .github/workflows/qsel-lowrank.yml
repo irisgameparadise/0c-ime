@@ -55,8 +55,8 @@ jobs:
             build/cc_base | tee build/cert_consts_base.txt
             build/cc_avx2 | tee build/cert_consts_avx2.txt
           else
-            cc -O3 -std=c11 -DQSEL_VARIANT=neon qsel_cert_consts.c qsel_lowrank.c qsel_disk.c -o build/cc_neon -lm -lpthread
-            build/cc_neon | tee build/cert_consts_neon.txt
+            cc -O3 -std=c11 qsel_cert_consts.c qsel_lowrank.c qsel_disk.c -o build/cc_plain -lm -lpthread
+            build/cc_plain | tee build/cert_consts_plain.txt
           fi
       - uses: actions/upload-artifact@v4
         with:
