@@ -64,10 +64,18 @@ bool zc_package_verify(zc_worker_config *cfg) {
     bool ok=fread(h,1,sizeof(h),f)==sizeof(h) && !memcmp(h,"0CQSEL1",8) &&
             (little(h+8,4)==2 || little(h+8,4)==3) && little(h+20,4)==cfg->punctuation && !memcmp(cfg->source_sha,h+72,32);
     if (ok) {
-        uint64_t offset=little(h+24,8);
-        ok=offset>=sizeof(h) && offset<size && little(h+32,8)==size-offset &&
-            seek_data(f,offset) && zc_sha256_file(f,size-offset,cfg->data_sha) &&
-            !memcmp(cfg->data_sha,h+40,32) && fgetc(f)==EOF && !ferror(f);
+        // v3 旗標 bit0：資料段之後有冷尾段（低秩表的冷列），不進這裡的整份雜湊，由 worker 讀回時分塊驗證
+        uint32_t flags=0;
+        if (little(h+8,4)==3) {
+            uint8_t fl[4];
+            ok=seek_data(f,420) && fread(fl,1,4,f)==4;
+            if (ok) flags=(uint32_t)little(fl,4);
+        }
+        bool tail=flags&1;
+        uint64_t offset=little(h+24,8), length=little(h+32,8);
+        ok=ok && !(flags&~1u) && offset>=sizeof(h) && offset<size && (tail ? length<=size-offset : length==size-offset) &&
+            seek_data(f,offset) && zc_sha256_file(f,length,cfg->data_sha) &&
+            !memcmp(cfg->data_sha,h+40,32) && (tail || fgetc(f)==EOF) && !ferror(f);
         if (ok) cfg->verify_model=false;
     }
     fclose(f);

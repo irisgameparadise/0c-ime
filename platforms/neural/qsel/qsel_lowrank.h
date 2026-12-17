@@ -34,6 +34,9 @@ int qsel_lr_cold_index(const qsel_lr *lr, int v);
 /* Row v of the table as f16 bits (D values).  Hot rows are copied from the mapping; cold rows are read from
  * the file, with the chunk they sit in verified (QSEL_LR_EIO on a read error or a hash mismatch). */
 int qsel_lr_row(const qsel_lr *lr, int v, uint16_t *out);
+/* Pointer to row v as f16 (little-endian host): a hot row inside the mapping, or a row of `cold_all`, the
+ * whole cold section as returned by qsel_lr_read_cold(lr, 0, ncold, ...).  v must be in range. */
+const uint16_t *qsel_lr_row_ptr(const qsel_lr *lr, int v, const uint16_t *cold_all);
 /* Cold rows c0 .. c0+n-1 in one read (the whole-table fallback), every chunk verified. */
 int qsel_lr_read_cold(const qsel_lr *lr, int c0, int n, uint16_t *out);
 

@@ -16,10 +16,12 @@ set CFLAGS=/nologo /O2 /std:c11 /experimental:c11atomics /MT /utf-8 /W3 /D_CRT_S
 cl %CFLAGS% /DQSEL_VARIANT=base /c "%SRC%qsel.c" /Fo"%OUT%\qsel_base.obj" || exit /b 1
 cl %CFLAGS% /arch:AVX2 /DQSEL_VARIANT=avx2 /c "%SRC%qsel.c" /Fo"%OUT%\qsel_avx2.obj" || exit /b 1
 cl %CFLAGS% /c "%SRC%qsel_dispatch.c" /Fo"%OUT%\qsel_dispatch.obj" || exit /b 1
+cl %CFLAGS% /c "%SRC%qsel_lowrank.c" /Fo"%OUT%\qsel_lowrank.obj" || exit /b 1
+cl %CFLAGS% /c "%SRC%qsel_disk.c" /Fo"%OUT%\qsel_disk.obj" || exit /b 1
 rem SHA-256 of the sources in this order (same as the Makefile and scripts/hf_models.py), embedded in the worker
 set "SHA="
-for /f "usebackq delims=" %%h in (`powershell -NoProfile -Command "$m = New-Object IO.MemoryStream; foreach ($f in 'worker.c','qsel.c','qsel.h','qsel_variant.h','qsel_dispatch.c','qsel_win.h') { $b = [IO.File]::ReadAllBytes($env:SRC + $f); $m.Write($b, 0, $b.Length) }; [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($m.ToArray())).Replace('-', '').ToLower()"`) do set "SHA=%%h"
+for /f "usebackq delims=" %%h in (`powershell -NoProfile -Command "$m = New-Object IO.MemoryStream; foreach ($f in 'worker.c','qsel.c','qsel.h','qsel_variant.h','qsel_dispatch.c','qsel_win.h','qsel_lowrank.c','qsel_lowrank.h','qsel_disk.c','qsel_disk.h') { $b = [IO.File]::ReadAllBytes($env:SRC + $f); $m.Write($b, 0, $b.Length) }; [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($m.ToArray())).Replace('-', '').ToLower()"`) do set "SHA=%%h"
 if not defined SHA (echo build_windows: cannot hash the sources 1>&2 & exit /b 1)
 cl %CFLAGS% /DQSEL_SOURCE_SHA=\"%SHA%\" /c "%SRC%worker.c" /Fo"%OUT%\worker.obj" || exit /b 1
-link /nologo /OUT:"%OUT%\0c-neural.exe" /SUBSYSTEM:CONSOLE "%OUT%\worker.obj" "%OUT%\qsel_base.obj" "%OUT%\qsel_avx2.obj" "%OUT%\qsel_dispatch.obj" || exit /b 1
+link /nologo /OUT:"%OUT%\0c-neural.exe" /SUBSYSTEM:CONSOLE "%OUT%\worker.obj" "%OUT%\qsel_base.obj" "%OUT%\qsel_avx2.obj" "%OUT%\qsel_dispatch.obj" "%OUT%\qsel_lowrank.obj" "%OUT%\qsel_disk.obj" || exit /b 1
 echo %OUT%\0c-neural.exe

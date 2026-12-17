@@ -6,6 +6,9 @@
  *   Windows        volume of the file (junctions resolved) -> IOCTL_STORAGE_QUERY_PROPERTY
  *                  StorageDeviceSeekPenaltyProperty; no seek penalty = SSD.  Failure (rights, UNC, removable,
  *                  virtual disks) -> UNKNOWN. */
+#if defined(__linux__) || defined(__ANDROID__)
+#define _GNU_SOURCE
+#endif
 #include "qsel_disk.h"
 
 #include <stdio.h>

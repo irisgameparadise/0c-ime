@@ -1,9 +1,11 @@
 /* Low-rank output table: see qsel_lowrank.h.  The error terms follow the derivation in lowrank-format.md
  * (every term is an upper bound evaluated in double and rounded outward at the end). */
+#if defined(__linux__) || defined(__ANDROID__)
+#define _GNU_SOURCE
+#endif
 #include "qsel_lowrank.h"
 
 #include <math.h>
-#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -11,7 +13,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
-#define _FILE_OFFSET_BITS 64
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -312,6 +313,12 @@ int qsel_lr_row(const qsel_lr *lr, int v, uint16_t *out) {
     const uint8_t *p = lr->hot + 2 * (size_t)i * (size_t)lr->D;
     for (int j = 0; j < lr->D; j++) out[j] = (uint16_t)(p[2 * j] | p[2 * j + 1] << 8);
     return QSEL_LR_OK;
+}
+
+const uint16_t *qsel_lr_row_ptr(const qsel_lr *lr, int v, const uint16_t *cold_all) {
+    uint32_t m = rd32(lr->rowmap + 4 * (size_t)v);
+    if (m >> 31) return cold_all + (size_t)(m & 0x7fffffffu) * (size_t)lr->D;
+    return (const uint16_t *)(const void *)(lr->hot + 2 * (size_t)m * (size_t)lr->D);
 }
 
 /* ---- bounds (lowrank-format.md §3) ---- */

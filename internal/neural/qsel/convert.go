@@ -28,14 +28,15 @@ const (
 )
 
 const (
-	magic       = "0CQSEL1\x00"
-	version     = 2 // 預設（f32）的檔案
+	magic   = "0CQSEL1\x00"
+	version = 2 // 預設（f32）的檔案
 	// versionNewDtype 是含新 dtype（binary16 等）的檔案；舊版讀取器在檔頭就拒絕。
 	versionNewDtype = 3
-	hdrFixed    = 424
-	hdrEntry    = 32
-	dataAlign   = 65536 // 資料段在檔案裡的位置
-	tensorAlign = 4096  // 每個張量在資料段裡的對齊（頁）
+	hdrFixed        = 424
+	flagColdTail    = 1 // offset 420 的旗標 bit0：資料段之後有冷尾段（低秩的 COLD）
+	hdrEntry        = 32
+	dataAlign       = 65536 // 資料段在檔案裡的位置
+	tensorAlign     = 4096  // 每個張量在資料段裡的對齊（頁）
 )
 
 const (
@@ -53,6 +54,8 @@ const (
 // Options 是轉檔選項；零值等於預設（f32）。
 type Options struct {
 	Weights string
+	// LowRank 另把選字模型的輸出層（與輸入嵌入共用的那張表）拆成低秩部分與冷列（LRTAB／COLD，見 lowrank.go）；只接 f16。
+	LowRank bool
 }
 
 func (o Options) f16() (bool, error) {
@@ -154,10 +157,12 @@ type tensorOut struct {
 	size                    int
 	data                    func() []byte
 	same                    int
+	cold                    bool // 放在冷尾段（資料段與其 SHA 之外），不進整份雜湊
 }
 
 type conv struct {
 	f16      bool // 線性層與輸入嵌入表存 binary16
+	lowrank  bool // 輸出層拆成 LRTAB／COLD
 	g        *graph
 	producer map[string]*node
 	users    map[string][]*node
@@ -713,7 +718,7 @@ func ConvertWith(model []byte, w io.WriteSeeker, opt Options) (info Info, err er
 	if err != nil {
 		return info, err
 	}
-	c := &conv{f16: f16, g: g, producer: map[string]*node{}, users: map[string][]*node{}, used: map[string]bool{}}
+	c := &conv{f16: f16, lowrank: opt.LowRank, g: g, producer: map[string]*node{}, users: map[string][]*node{}, used: map[string]bool{}}
 	for _, n := range g.Nodes {
 		for _, o := range n.Output {
 			need(c.producer[o] == nil, "%s 有兩個來源", o)
@@ -724,6 +729,10 @@ func ConvertWith(model []byte, w io.WriteSeeker, opt Options) (info Info, err er
 		}
 	}
 	cfg := c.convert()
+	if opt.LowRank {
+		need(f16 && cfg.kind == KindSelect, "低秩只用於選字模型的 f16 權重（-weights f16 -lowrank）")
+		c.lowRank(cfg.vocab, cfg.hidden)
+	}
 
 	// 資料段：照 slot 排，每個張量對齊一頁；共用的 slot 指向同一段
 	slices.SortFunc(c.out, func(a, b tensorOut) int { return a.slot - b.slot })
@@ -732,7 +741,7 @@ func ConvertWith(model []byte, w io.WriteSeeker, opt Options) (info Info, err er
 	var table []entry
 	end := 0
 	for _, t := range c.out {
-		if t.same >= 0 {
+		if t.same >= 0 || t.cold {
 			continue
 		}
 		off := (end + tensorAlign - 1) / tensorAlign * tensorAlign
@@ -748,6 +757,21 @@ func ConvertWith(model []byte, w io.WriteSeeker, opt Options) (info Info, err er
 			table = append(table, entry{t.slot, t.dtype, t.rows, t.cols, e.off, e.length})
 		}
 	}
+	// 冷尾段：熱段（資料段）結束後，4096 對齊起，各張量依 slot 順序、64 對齊；offset 仍相對資料段起點
+	hotEnd := end
+	coldEnd := (hotEnd + tensorAlign - 1) / tensorAlign * tensorAlign
+	hasCold := false
+	for _, t := range c.out {
+		if !t.cold {
+			continue
+		}
+		off := (coldEnd + 63) / 64 * 64
+		e := entry{t.slot, t.dtype, t.rows, t.cols, off, t.size}
+		coldEnd = off + t.size
+		at[t.slot] = e
+		table = append(table, e)
+		hasCold = true
+	}
 	slices.SortFunc(table, func(a, b entry) int { return a.slot - b.slot })
 	size := hdrFixed + hdrEntry*len(table)
 	need(size <= dataAlign, "張量表太大")
@@ -759,7 +783,7 @@ func ConvertWith(model []byte, w io.WriteSeeker, opt Options) (info Info, err er
 	out := io.MultiWriter(w, sum)
 	written := 0
 	for _, t := range c.out {
-		if t.same >= 0 {
+		if t.same >= 0 || t.cold {
 			continue
 		}
 		e := at[t.slot]
@@ -774,9 +798,25 @@ func ConvertWith(model []byte, w io.WriteSeeker, opt Options) (info Info, err er
 		written = e.off + len(b)
 	}
 	dataSHA := sum.Sum(nil)
+	hotLen := written
+	for _, t := range c.out { // 冷尾段：不進 SHA
+		if !t.cold {
+			continue
+		}
+		e := at[t.slot]
+		if _, err = w.Write(make([]byte, e.off-written)); err != nil {
+			return info, err
+		}
+		b := t.data()
+		need(len(b) == t.size, "slot %d 大小 %d，應為 %d", t.slot, len(b), t.size)
+		if _, err = w.Write(b); err != nil {
+			return info, err
+		}
+		written = e.off + len(b)
+	}
 	srcSHA := sha256.Sum256(model)
 	fileVersion := version
-	if c.f16 {
+	if c.f16 || hasCold || c.lowrank {
 		fileVersion = versionNewDtype
 	}
 	h := make([]byte, size)
@@ -786,7 +826,10 @@ func ConvertWith(model []byte, w io.WriteSeeker, opt Options) (info Info, err er
 	le.PutUint32(h[12:], uint32(size))
 	le.PutUint32(h[20:], uint32(cfg.kind))
 	le.PutUint64(h[24:], dataAlign)
-	le.PutUint64(h[32:], uint64(written))
+	le.PutUint64(h[32:], uint64(hotLen))
+	if hasCold {
+		le.PutUint32(h[420:], flagColdTail)
+	}
 	copy(h[40:], dataSHA)
 	copy(h[72:], srcSHA[:])
 	for i, v := range []int{cfg.hidden, cfg.layers, cfg.heads, cfg.headDim, cfg.inter, cfg.vocab, cfg.nBases, cfg.nTones,
@@ -818,4 +861,43 @@ func ConvertWith(model []byte, w io.WriteSeeker, opt Options) (info Info, err er
 	info = Info{Kind: cfg.kind, Hidden: cfg.hidden, Layers: cfg.layers, Inter: cfg.inter, Vocab: cfg.vocab,
 		Classes: cfg.classes, SourceSHA256: hex.EncodeToString(srcSHA[:]), DataSHA256: hex.EncodeToString(dataSHA)}
 	return info, err
+}
+
+// 低秩檔的槽（lowrank-format.md）
+const (
+	sLRTab  = 528
+	sCold   = 529
+	dtLRTab = 7
+	dtCold  = 8
+)
+
+// lowRank 把已放好的輸入嵌入／輸出層（slot sDecEmb 與共用的 sOutQ，f16）換成 LRTAB（熱段）與 COLD（冷尾段）。
+func (c *conv) lowRank(vocab, hidden int) {
+	var tab []byte
+	kept := c.out[:0]
+	for _, t := range c.out {
+		switch {
+		case t.slot == sDecEmb:
+			need(t.dtype == dtF16 && t.rows == vocab && t.cols == hidden, "低秩要 f16 的輸出表")
+			tab = t.data()
+		case t.slot == sOutQ:
+		default:
+			kept = append(kept, t)
+		}
+	}
+	need(tab != nil, "找不到輸出表")
+	w := make([]float32, vocab*hidden)
+	for i := range w {
+		w[i] = f16ToF32(binary.LittleEndian.Uint16(tab[2*i:]))
+	}
+	lr, err := BuildLowRank(w, vocab, hidden, LowRankOptions{})
+	need(err == nil, "低秩拆解失敗：%v", err)
+	blob := lr.MarshalLRTAB()
+	c.out = append(kept, tensorOut{slot: sLRTab, dtype: dtLRTab, rows: 1, cols: len(blob), size: len(blob), same: -1,
+		data: func() []byte { return blob }})
+	if n := lr.NCold(); n > 0 {
+		cold := lr.ColdBytes()
+		c.out = append(c.out, tensorOut{slot: sCold, dtype: dtCold, rows: n, cols: hidden, size: len(cold), same: -1, cold: true,
+			data: func() []byte { return cold }})
+	}
 }

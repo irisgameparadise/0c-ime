@@ -14,6 +14,8 @@ import (
 // Header 是 qsel 檔頭裡宿主要核對的部分（完整的檔頭與張量表由 worker 的 qsel_open 核對，含 CRC）。
 type Header struct {
 	Kind                     int
+	Version                  int
+	ColdTail                 bool   // v3 旗標 bit0：資料段（與 SHA）之後還有冷資料尾段，讀回時另行分塊驗證
 	DataSHA256, SourceSHA256 string // 資料段、轉檔來源 model.onnx 的 SHA-256
 	DataOffset, DataSize     int64
 }
@@ -29,6 +31,7 @@ func ReadHeader(r io.Reader) (Header, error) {
 	if string(b[:8]) != magic || (le.Uint32(b[8:]) != version && le.Uint32(b[8:]) != versionNewDtype) {
 		return h, errors.New("not a qsel v2 or v3 file")
 	}
+	h.Version = int(le.Uint32(b[8:]))
 	h.Kind = int(le.Uint32(b[20:]))
 	h.DataOffset, h.DataSize = int64(le.Uint64(b[24:])), int64(le.Uint64(b[32:]))
 	h.DataSHA256, h.SourceSHA256 = hex.EncodeToString(b[40:72]), hex.EncodeToString(b[72:104])
@@ -51,12 +54,27 @@ func Check(path string, kind int, sourceSHA string, full bool) (Header, error) {
 	if err != nil {
 		return h, err
 	}
+	if h.Version == versionNewDtype && h.DataOffset >= hdrFixed {
+		var fl [4]byte
+		if _, err := f.ReadAt(fl[:], 420); err != nil {
+			return h, fmt.Errorf("%s: %w", path, err)
+		}
+		flags := binary.LittleEndian.Uint32(fl[:])
+		if flags&^flagColdTail != 0 {
+			return h, fmt.Errorf("%s has unknown flags", path)
+		}
+		h.ColdTail = flags&flagColdTail != 0
+	}
+	sizeOK := st.Size() == h.DataOffset+h.DataSize
+	if h.ColdTail {
+		sizeOK = st.Size() >= h.DataOffset+h.DataSize
+	}
 	switch {
 	case kind >= 0 && h.Kind != kind:
 		return h, fmt.Errorf("%s is the wrong kind of model", path)
 	case h.SourceSHA256 != sourceSHA:
 		return h, fmt.Errorf("%s was not converted from this model.onnx", path)
-	case h.DataOffset < 104 || h.DataSize <= 0 || !st.Mode().IsRegular() || st.Size() != h.DataOffset+h.DataSize:
+	case h.DataOffset < 104 || h.DataSize <= 0 || !st.Mode().IsRegular() || !sizeOK:
 		return h, fmt.Errorf("%s has the wrong size", path)
 	}
 	if !full {
@@ -66,7 +84,7 @@ func Check(path string, kind int, sourceSHA string, full bool) (Header, error) {
 		return h, err
 	}
 	sum := sha256.New()
-	if _, err := io.Copy(sum, bufio.NewReaderSize(f, 1<<20)); err != nil {
+	if _, err := io.CopyN(sum, bufio.NewReaderSize(f, 1<<20), h.DataSize); err != nil {
 		return h, err
 	}
 	if hex.EncodeToString(sum.Sum(nil)) != h.DataSHA256 {

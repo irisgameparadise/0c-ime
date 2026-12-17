@@ -17,7 +17,7 @@ CFLAGS ?= -O3
 override CFLAGS += -std=c11 -Wall -Wextra
 LDLIBS = -lm -lpthread
 PY ?= python3
-SRC = qsel.c qsel.h qsel_variant.h qsel_dispatch.c qsel_win.h
+SRC = qsel.c qsel.h qsel_variant.h qsel_dispatch.c qsel_win.h qsel_lowrank.h qsel_disk.h
 ARCH := $(shell $(CC) -dumpmachine)
 ifneq ($(findstring apple-darwin,$(ARCH)),)
 # macOS：跟 App 一樣從 13.0 起都能跑（不指定時最低版本是建置機的系統版本）
@@ -26,9 +26,9 @@ override CFLAGS += -mmacosx-version-min=$(MACOSX_MIN)
 endif
 ifneq ($(filter x86_64-%,$(ARCH)),)
 # x86-64：兩份實作＋分派
-QSEL_OBJS = $(BUILD)/qsel_base.o $(BUILD)/qsel_avx2.o $(BUILD)/qsel_dispatch.o
+QSEL_OBJS = $(BUILD)/qsel_base.o $(BUILD)/qsel_avx2.o $(BUILD)/qsel_dispatch.o $(BUILD)/qsel_lowrank.o $(BUILD)/qsel_disk.o
 else
-QSEL_OBJS = $(BUILD)/qsel.o
+QSEL_OBJS = $(BUILD)/qsel.o $(BUILD)/qsel_lowrank.o $(BUILD)/qsel_disk.o
 endif
 
 .PHONY: all test test-asan fuzz bench android parity clean lowrank-test
@@ -47,12 +47,19 @@ $(BUILD)/qsel_dispatch.o: $(SRC)
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -c -o $@ qsel_dispatch.c
 
+$(BUILD)/qsel_lowrank.o: qsel_lowrank.c qsel_lowrank.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -c -o $@ qsel_lowrank.c
+$(BUILD)/qsel_disk.o: qsel_disk.c qsel_disk.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -c -o $@ qsel_disk.c
+
 $(BUILD)/libqsel.so: $(QSEL_OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -fPIC -shared -o $@ $(QSEL_OBJS) $(LDLIBS)
 
 # 0c-neural：0c-server 啟動的原生 worker（worker.c）。內嵌原始碼的 SHA-256（依 WORKER_SOURCES 的順序串起來算，
 # 跟 build_windows.cmd、scripts/hf_models.py 相同），打包時核對出貨的 worker 是這份原始碼建的。
-WORKER_SOURCES = worker.c qsel.c qsel.h qsel_variant.h qsel_dispatch.c qsel_win.h
+WORKER_SOURCES = worker.c qsel.c qsel.h qsel_variant.h qsel_dispatch.c qsel_win.h qsel_lowrank.c qsel_lowrank.h qsel_disk.c qsel_disk.h
 SOURCE_SHA = $(shell cat $(WORKER_SOURCES) | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)
 $(BUILD)/0c-neural: $(WORKER_SOURCES) $(QSEL_OBJS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -DQSEL_SOURCE_SHA='"$(SOURCE_SHA)"' -o $@ worker.c $(QSEL_OBJS) $(LDLIBS)
@@ -61,7 +68,7 @@ $(BUILD)/0c-neural: $(WORKER_SOURCES) $(QSEL_OBJS)
 # 32 位元平台才測得到「檔案大小放不下 size_t」：不開時 fstat 對 2 GiB 以上的檔案直接失敗。
 $(BUILD)/qsel_sizes_test: qsel_sizes_test.c $(SRC)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -D_FILE_OFFSET_BITS=64 -UNDEBUG -o $@ qsel_sizes_test.c $(LDLIBS)
+	$(CC) $(CFLAGS) -D_FILE_OFFSET_BITS=64 -UNDEBUG -o $@ qsel_sizes_test.c qsel_lowrank.c qsel_disk.c $(LDLIBS)
 
 # 碟型判斷（qsel_disk.c）：QSEL_DISK 覆寫、假的 sysfs 樹、真機探測。
 $(BUILD)/qsel_disk_test: qsel_disk_test.c qsel_disk.c qsel_disk.h
@@ -114,8 +121,8 @@ NDK_CC = $(NDK)/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android2
 android: $(SRC) qsel_bench.c
 	@test -n "$(NDK)" || { echo "set NDK"; exit 1; }
 	@mkdir -p $(BUILD)/android-arm64
-	$(NDK_CC) -O3 -std=c11 -Wall -Wextra -o $(BUILD)/android-arm64/qsel_bench qsel_bench.c qsel.c -lm
-	$(NDK_CC) -O3 -std=c11 -Wall -Wextra -fPIC -shared -o $(BUILD)/android-arm64/libqsel.so qsel.c -lm
+	$(NDK_CC) -O3 -std=c11 -Wall -Wextra -o $(BUILD)/android-arm64/qsel_bench qsel_bench.c qsel.c qsel_lowrank.c qsel_disk.c -lm
+	$(NDK_CC) -O3 -std=c11 -Wall -Wextra -fPIC -shared -o $(BUILD)/android-arm64/libqsel.so qsel.c qsel_lowrank.c qsel_disk.c -lm
 
 parity: $(BUILD)/libqsel.so
 	@test -n "$(MODEL)" || { echo "set MODEL"; exit 1; }

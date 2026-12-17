@@ -20,6 +20,8 @@
 #include "qsel_variant.h"
 #endif
 #include "qsel.h"
+#include "qsel_disk.h"
+#include "qsel_lowrank.h"
 
 #include <errno.h>
 #include <math.h>
@@ -77,9 +79,12 @@
 #define HDR_FIXED 424
 #define HDR_ENTRY 32
 #define MAX_LAYERS 32
-#define MAX_TENSORS (16 + MAX_LAYERS * 16)
+#define MAX_TENSORS (16 + MAX_LAYERS * 16 + 32) /* 槽 528–543 留給低秩（LRTAB、COLD…）：見 lowrank-format.md */
+#define S_LRTAB 528
+#define S_COLD 529
+#define FLAG_COLD_TAIL 1u /* offset 420：資料段（與 SHA）之後有冷尾段 */
 
-enum { DT_F32 = 1, DT_Q4B16 = 2, DT_I64 = 3, DT_F16 = 4 };
+enum { DT_F32 = 1, DT_Q4B16 = 2, DT_I64 = 3, DT_F16 = 4, DT_LRTAB = 7, DT_COLD = 8 };
 enum {
     S_EMB_NORM, S_FINAL_NORM, S_HEAD_DENSE, S_HEAD_NORM, S_DEC_EMB, S_BASE_EMB, S_TONE_EMB,
     S_TYPE_EMB, S_OUT_IDS, S_OUT_BIAS, S_OUT_Q, S_OUT_S,
@@ -135,6 +140,10 @@ struct qsel_model {
     const float *emb_norm, *final_norm, *head_dense, *head_norm, *dec_emb, *base_emb, *tone_emb,
         *type_emb, *out_bias;
     const uint16_t *dec_h; /* 輸入嵌入表是 binary16 時（dec_emb 為 NULL） */
+    /* 低秩檔：輸入嵌入與輸出層由 LRTAB（熱列）與冷尾段（冷列）組成，沒有槽 4、10 的全表；lr_on＝目前實際啟用低秩區間 */
+    qsel_lr *lr;
+    int lr_on;
+    char *path;
     const int64_t *out_ids;
     q4mat out;
     /* 補標點：分類頭（n_cls 類） */
@@ -346,7 +355,8 @@ static int parse(qsel_model *m) {
     m->kind = version == 1 ? QSEL_SELECT : (int)rd32(h + 20);
     if (m->kind != QSEL_SELECT && m->kind != QSEL_PUNCT) return QSEL_EFORMAT;
     /* offset 420：v3 的旗標。目前沒有定義任何位元；v1、v2 這 4 bytes 本來就是保留的 0。 */
-    if (rd32(h + 420) != 0) return QSEL_EFORMAT;
+    uint32_t flags = rd32(h + 420);
+    if ((flags & ~FLAG_COLD_TAIL) || (flags && version < 3) || (flags && m->dmap)) return QSEL_EFORMAT;
     uint32_t hbytes = rd32(h + 12);
     if (hbytes < HDR_FIXED || hbytes > m->map_len) return QSEL_EFORMAT;
     /* Bound the CRC scratch allocation by the format, even for large mapped files. */
@@ -366,7 +376,8 @@ static int parse(qsel_model *m) {
         if (doff != 0 || dlen != m->dmap_len) return QSEL_EFORMAT;
         m->data = m->dmap;
     } else {
-        if (doff < hbytes || doff % 4096 || doff > m->map_len || m->map_len - doff != dlen) return QSEL_EFORMAT;
+        if (doff < hbytes || doff % 4096 || doff > m->map_len) return QSEL_EFORMAT;
+        if (flags & FLAG_COLD_TAIL ? m->map_len - doff < dlen : m->map_len - doff != dlen) return QSEL_EFORMAT;
         m->data = m->map + doff;
     }
     m->data_len = (size_t)dlen;
@@ -394,15 +405,27 @@ static int parse(qsel_model *m) {
         !(m->eps > 0 && m->eps < 1) || !(m->scale > 0 && m->scale < 1e3f))
         return QSEL_EFORMAT;
     entry_t e[MAX_TENSORS];
+    uint64_t cold_off = 0, cold_len = 0;
     memset(e, 0, sizeof e);
     for (uint32_t i = 0; i < nt; i++) {
         const uint8_t *t = h + HDR_FIXED + (size_t)i * HDR_ENTRY;
         uint32_t slot = rd32(t), dtype = rd32(t + 4), rows = rd32(t + 8), cols = rd32(t + 12);
         uint64_t off = rd64(t + 16), len = rd64(t + 24);
-        if (slot >= MAX_TENSORS || e[slot].present || off % 64 || off > dlen || len > dlen - off) return QSEL_EFORMAT;
+        if (slot >= MAX_TENSORS || e[slot].present || off % 64) return QSEL_EFORMAT;
         uint64_t elements = (uint64_t)rows * cols;
         if (!elements) return QSEL_EFORMAT;
-        if (dtype == DT_Q4B16) {
+        if (dtype == DT_COLD) { /* 冷尾段：在資料段之外，不映射進來用，只記下檔案裡的位置 */
+            if (version < 3 || slot != S_COLD || !(flags & FLAG_COLD_TAIL) || off < dlen || off > m->map_len - doff ||
+                len > m->map_len - doff - off || elements > UINT64_MAX / 2 || len != elements * 2)
+                return QSEL_EFORMAT;
+            cold_off = doff + off, cold_len = len;
+            e[slot] = (entry_t){1, DT_COLD, rows, cols, NULL};
+            continue;
+        }
+        if (off > dlen || len > dlen - off) return QSEL_EFORMAT;
+        if (dtype == DT_LRTAB) {
+            if (version < 3 || slot != S_LRTAB || rows != 1 || len != cols) return QSEL_EFORMAT;
+        } else if (dtype == DT_Q4B16) {
             if (cols % 16 || len != elements / 2) return QSEL_EFORMAT;
         } else {
             unsigned width = dtype == DT_F32 ? 4 : dtype == DT_I64 ? 8 : dtype == DT_F16 ? 2 : 0;
@@ -418,7 +441,22 @@ static int parse(qsel_model *m) {
     NEED(S_FINAL_NORM, DT_F32, 1, D, m->final_norm);
     NEED(S_HEAD_DENSE, DT_F32, D, D, m->head_dense);
     NEED(S_HEAD_NORM, DT_F32, 1, D, m->head_norm);
-    if (get(e, S_DEC_EMB, DT_F16, m->vocab, D, &p)) {
+    int lowrank = e[S_LRTAB].present;
+    if (lowrank) {
+        /* 輸入嵌入與輸出層都從低秩表取：槽 4、10 不能同時存在；COLD 有沒有取決於有沒有冷列（qsel_lr_open 核對） */
+        if (!select || e[S_DEC_EMB].present || e[S_OUT_Q].present || e[S_OUT_Q + 1].present || (e[S_COLD].present && !cold_len) ||
+            (!e[S_COLD].present && (flags & FLAG_COLD_TAIL)))
+            return QSEL_EFORMAT;
+        int lrc = qsel_lr_open(&m->lr, e[S_LRTAB].ptr, e[S_LRTAB].cols, m->vocab, D, m->path, cold_off, cold_len);
+        if (lrc != QSEL_LR_OK) return lrc == QSEL_LR_EIO ? QSEL_EIO : lrc == QSEL_LR_ENOMEM ? QSEL_ENOMEM : QSEL_EFORMAT;
+        const char *fb = getenv("QSEL_WEIGHTS_FALLBACK");
+        m->lr_on = !(fb && fb[0] == '1') && qsel_disk_class(m->path) == QSEL_DISK_SSD;
+    } else if (e[S_COLD].present) {
+        return QSEL_EFORMAT;
+    }
+    if (lowrank) {
+        /* 沒有全表 */
+    } else if (get(e, S_DEC_EMB, DT_F16, m->vocab, D, &p)) {
         m->dec_h = p;
     } else {
         NEED(S_DEC_EMB, DT_F32, m->vocab, D, m->dec_emb);
@@ -429,7 +467,8 @@ static int parse(qsel_model *m) {
         NEED(S_TONE_EMB, DT_F32, m->n_tones, D, m->tone_emb);
         NEED(S_OUT_IDS, DT_I64, 1, m->n_out, m->out_ids);
         NEED(S_OUT_BIAS, DT_F32, 1, m->vocab, m->out_bias);
-        if (!get_q4(e, S_OUT_Q, m->vocab, D, &m->out)) return QSEL_EFORMAT;
+        if (lowrank) m->out = (q4mat){.n = m->vocab, .k = D};
+        else if (!get_q4(e, S_OUT_Q, m->vocab, D, &m->out)) return QSEL_EFORMAT;
         if (version == 1 && (m->out.f || m->out.h)) return QSEL_EFORMAT;
     } else {
         /* 補標點：分類頭；沒有讀音嵌入與詞表輸出層 */
@@ -470,7 +509,7 @@ static int parse(qsel_model *m) {
         if (m->out_ids[i] < 0 || m->out_ids[i] >= m->vocab) return QSEL_EFORMAT;
     /* The embedding table is read a few rows at a time: no readahead around them. */
 #ifndef _WIN32
-    {
+    if (m->dec_h || m->dec_emb) {
         uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
         uintptr_t a = m->dec_h ? (uintptr_t)m->dec_h : (uintptr_t)m->dec_emb;
         uintptr_t z = a + (uintptr_t)m->vocab * D * (m->dec_h ? 2 : 4);
@@ -488,6 +527,13 @@ int qsel_open(const char *path, const char *data_path, int threads, qsel_model *
     if (threads > 64) threads = 64;
     qsel_model *m = calloc(1, sizeof *m);
     if (!m) return QSEL_ENOMEM;
+    size_t plen = strlen(path) + 1;
+    m->path = malloc(plen);
+    if (!m->path) {
+        free(m);
+        return QSEL_ENOMEM;
+    }
+    memcpy(m->path, path, plen);
     int rc = map_file(path, &m->map, &m->map_len);
     if (rc == QSEL_OK && data_path) rc = map_file(data_path, &m->dmap, &m->dmap_len);
     if (rc == QSEL_OK) rc = parse(m);
@@ -495,6 +541,8 @@ int qsel_open(const char *path, const char *data_path, int threads, qsel_model *
         int e = errno;
         if (m->map) munmap(m->map, m->map_len);
         if (m->dmap) munmap(m->dmap, m->dmap_len);
+        qsel_lr_close(m->lr);
+        free(m->path);
         free(m);
         errno = e;
         return rc;
@@ -553,6 +601,8 @@ void qsel_close(qsel_model *m) {
     pthread_cond_destroy(&m->done);
     if (m->map) munmap(m->map, m->map_len);
     if (m->dmap) munmap(m->dmap, m->dmap_len);
+    qsel_lr_close(m->lr);
+    free(m->path);
     free(m);
 }
 
@@ -1294,7 +1344,19 @@ typedef struct {
     float *panels;
     float *logits; /* per thread P*VCHUNK */
     int kmax;
+    const uint16_t *cold; /* 低秩檔：整段冷列（f16，精確路徑一次讀進來）；否則 NULL */
 } out_t;
+
+/* 輸出層的第 n0 .. n0+nr-1 列還原成 fp32 面板：一般檔照舊 dequant，低秩檔從熱列與整段冷列取（位元與 f16 檔相同）。 */
+static void out_panel(const out_t *o, int n0, int nr, float *panel) {
+    const qsel_model *m = o->m;
+    if (!m->lr) {
+        dequant(&m->out, n0, nr, panel);
+        return;
+    }
+    for (int r = 0; r < nr; r++) h2f_n(qsel_lr_row_ptr(m->lr, n0 + r, o->cold), panel + (size_t)r * m->D, m->D);
+    if (nr < NT) memset(panel + (size_t)nr * m->D, 0, (size_t)(NT - nr) * m->D * 4);
+}
 
 static void out_task(void *ctx, int c, int thread) {
     out_t *o = ctx;
@@ -1312,7 +1374,7 @@ static void out_task(void *ctx, int c, int thread) {
         const float *pn = panel;
         if (m->out.f) pn = m->out.f + (size_t)n0 * m->D;
         else
-            for (int r = 0; r < nr; r += NT) dequant(&m->out, n0 + r, nr - r < NT ? nr - r : NT, panel + (size_t)r * m->D);
+            for (int r = 0; r < nr; r += NT) out_panel(o, n0 + r, nr - r < NT ? nr - r : NT, panel + (size_t)r * m->D);
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, P, nr, m->D, 1.0f, o->x, m->D, pn, m->D, 0.0f,
                     lg + (n0 - v0), VCHUNK);
     }
@@ -1321,7 +1383,7 @@ static void out_task(void *ctx, int c, int thread) {
         int nr = v1 - n0 < NT ? v1 - n0 : NT;
         const float *pn = panel;
         if (m->out.f && nr == NT) pn = m->out.f + (size_t)n0 * m->D;
-        else dequant(&m->out, n0, nr, panel);
+        else out_panel(o, n0, nr, panel);
         panel_rows(o->xt, P, pn, nr, m->D, lg + (n0 - v0), VCHUNK, 0);
     }
 #endif
@@ -1599,12 +1661,20 @@ static int forward(qsel_model *m, const qsel_inputs *in, float *scores, float *p
         }
     }
     /* embeddings */
+    int emb_rc = QSEL_OK;
     for (int i = c; i < L; i++) {
         float *e = hb + (size_t)i * D;
         int64_t ty = in->types[i];
         if (ty == m->reading_type) {
             const float *b = m->base_emb + (size_t)in->bases[i] * D, *t = m->tone_emb + (size_t)in->tones[i] * D;
             for (int d = 0; d < D; d++) e[d] = b[d] + t[d];
+        } else if (m->lr) {
+            uint16_t row[4096]; /* D <= 4096：冷列讀回（pread，驗過分塊雜湊）或熱列 */
+            if (qsel_lr_row(m->lr, (int)in->ids[i], row) != QSEL_LR_OK) {
+                emb_rc = QSEL_EIO;
+                break;
+            }
+            h2f_n(row, e, D);
         } else {
             if (m->dec_h) h2f_n(m->dec_h + (size_t)in->ids[i] * D, e, D); /* D % 32 == 0 */
             else memcpy(e, m->dec_emb + (size_t)in->ids[i] * D, (size_t)D * 4);
@@ -1612,6 +1682,11 @@ static int forward(qsel_model *m, const qsel_inputs *in, float *scores, float *p
         const float *te = m->type_emb + (size_t)ty * D;
         for (int d = 0; d < D; d++) e[d] += te[d];
         layernorm(e, m->emb_norm, x + (size_t)i * D, D, m->eps);
+    }
+    if (emb_rc != QSEL_OK) {
+        free(ws);
+        pthread_mutex_unlock(&m->call);
+        return emb_rc;
     }
 
     /* 每一列的運算不因同一塊、同一段裡有哪些列而變，所以只算 [c, L) 列跟算全部 L 列，
@@ -1731,8 +1806,21 @@ static int forward(qsel_model *m, const qsel_inputs *in, float *scores, float *p
 #ifndef QSEL_ACCELERATE
     pack_x(v, D, P, D, s.xt);
 #endif
-    out_t ot = {m, v, s.xt, P, mx, sm, ts, tstart, tlogit, s.panels, (float *)(ws + w.logits), kmax};
+    /* 低秩檔的精確路徑（qsel_score）：整段冷列一次讀進來（逐塊驗），用完即丟，不留在行程裡 */
+    uint16_t *cold = NULL;
+    if (m->lr && qsel_lr_ncold(m->lr) > 0) {
+        cold = malloc((size_t)qsel_lr_ncold(m->lr) * (size_t)D * 2);
+        if (!cold || qsel_lr_read_cold(m->lr, 0, qsel_lr_ncold(m->lr), cold) != QSEL_LR_OK) {
+            int rc = cold ? QSEL_EIO : QSEL_ENOMEM;
+            free(cold);
+            free(ws);
+            pthread_mutex_unlock(&m->call);
+            return rc;
+        }
+    }
+    out_t ot = {m, v, s.xt, P, mx, sm, ts, tstart, tlogit, s.panels, (float *)(ws + w.logits), kmax, cold};
     run(m, out_task, &ot, chunks);
+    free(cold);
 
     /* merge the chunks in a fixed order: log p = (x - max) - log(sum exp(x - max)) */
     float *lse_max = q, *lse_log = q + P; /* q is free now (P <= L) */
