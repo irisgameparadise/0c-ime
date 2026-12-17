@@ -4,6 +4,8 @@
 name: qsel low-rank
 
 on:
+  push:
+    branches: ['ci/**']
   pull_request:
     paths:
       - platforms/neural/qsel/**
