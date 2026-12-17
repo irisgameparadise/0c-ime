@@ -1567,7 +1567,219 @@ static void rope(float *x, int L, int D, int hd, const float *cs, const float *s
 }
 
 /* 兩種模型共用的前向：骨幹之後，選字讀詞表輸出層的分數（scores），補標點跑分類頭（probs [P][n_cls]）。 */
-static int forward(qsel_model *m, const qsel_inputs *in, float *scores, float *probs) {
+
+/* ---- 低秩檔的區間分數（qsel_score_bounds；推導見 lowrank-format.md 與認證式文件） ---- */
+
+#include "qsel_cert_consts.h"
+
+#ifndef QSEL_VARIANT_NAME
+#ifdef QSEL_VARIANT
+#define QSEL_STR2(x) #x
+#define QSEL_STR(x) QSEL_STR2(x)
+#define QSEL_VARIANT_NAME QSEL_STR(QSEL_VARIANT)
+#else
+#define QSEL_VARIANT_NAME "plain"
+#endif
+#endif
+
+/* exp 與 log 的簽名：固定 4096 個輸入上，這份建置的向量 exp（有的話）、expf、logf 的輸出位元。 */
+static uint64_t cert_signature(void) {
+    uint64_t hsh = 1469598103934665603ull;
+    float in[8], out[8];
+    (void)in;
+    for (int i = 0; i < 4096; i++) {
+        uint32_t u = (uint32_t)i * 2654435761u;
+        float d = -87.0f * ((float)(u >> 8) / 16777216.0f);
+        float sv = 0.99f + 28000.0f * ((float)((u * 40503u) >> 8) / 16777216.0f);
+        for (int l = 0; l < 8; l++) in[l] = d;
+#if QSEL_AVX2
+        _mm256_storeu_ps(out, vexp8(_mm256_loadu_ps(in)));
+#elif QSEL_NEON
+        vst1q_f32(out, vexpq(vld1q_f32(in)));
+#else
+        out[0] = 0;
+#endif
+        float e = expf(d), lg = logf(sv);
+        uint32_t b[3];
+        memcpy(&b[0], &out[0], 4), memcpy(&b[1], &e, 4), memcpy(&b[2], &lg, 4);
+        for (int k = 0; k < 3; k++) hsh = (hsh ^ b[k]) * 1099511628211ull;
+    }
+    return hsh;
+}
+
+static const qsel_cert_entry *cert_lookup(void) {
+    uint64_t sig = cert_signature();
+    for (size_t i = 0; i < sizeof qsel_cert_table / sizeof *qsel_cert_table; i++)
+        if (qsel_cert_table[i].signature == sig && !strcmp(qsel_cert_table[i].variant, QSEL_VARIANT_NAME)) return &qsel_cert_table[i];
+    return NULL;
+}
+
+#define BUF 5.9604644775390625e-08 /* u_f */
+#define BUD 1.1102230246251565e-16 /* u_d */
+
+static void outward(double l, double u, float *lo, float *hi) {
+    float fl = (float)l, fh = (float)u;
+    if ((double)fl > l) fl = nextafterf(fl, -INFINITY);
+    if ((double)fh < u) fh = nextafterf(fh, INFINITY);
+    *lo = fl, *hi = fh;
+}
+
+typedef struct {
+    const qsel_model *m;
+    const float *xt;
+    int P;
+    const qsel_lr_ctx *ctx;
+    const double *eh; /* [P]：熱列 logit 的固定誤差項 2·γ_D·‖h‖·Wmax·(1+u_f)（再加 u_f|x|） */
+    float *mxl, *sml, *mxh, *smh; /* [chunks][P] */
+    const int32_t *tgt, *tstart;
+    float *tlo, *thi; /* [R*N] */
+    double escale;
+    float *scratch;   /* 每個執行緒 2*P*VCHUNK + P*NT + NT*D */
+    size_t stride;
+} bnd_t;
+
+static void bnd_task(void *vctx, int c, int thread) {
+    bnd_t *o = vctx;
+    const qsel_model *m = o->m;
+    int P = o->P, D = m->D;
+    int v0 = c * VCHUNK, v1 = v0 + VCHUNK < m->vocab ? v0 + VCHUNK : m->vocab, nv = v1 - v0;
+    float *lo = o->scratch + (size_t)thread * o->stride, *hi = lo + (size_t)P * VCHUNK, *tmp = hi + (size_t)P * VCHUNK,
+          *panel = tmp + (size_t)P * NT;
+    const float *bias = m->out_bias + v0;
+    /* 熱列：精確的 logit（照基底的乘加路徑，分組走 panel_rows），再加上基底可能的順序差 */
+    int hot[VCHUNK], nh = 0;
+    for (int b = 0; b < nv; b++) {
+        if (qsel_lr_cold_index(m->lr, v0 + b) < 0) hot[nh++] = b;
+    }
+    for (int g = 0; g < nh; g += NT) {
+        int gr = nh - g < NT ? nh - g : NT;
+        for (int r = 0; r < gr; r++) h2f_n(qsel_lr_row_ptr(m->lr, v0 + hot[g + r], NULL), panel + (size_t)r * D, D);
+        if (gr < NT) memset(panel + (size_t)gr * D, 0, (size_t)(NT - gr) * D * 4);
+        panel_rows(o->xt, P, panel, gr, D, tmp, NT, 0);
+        for (int p = 0; p < P; p++)
+            for (int r = 0; r < gr; r++) {
+                int b = hot[g + r];
+                float x = tmp[(size_t)p * NT + r] + bias[b];
+                if (bias[b] == -INFINITY) {
+                    lo[(size_t)p * VCHUNK + b] = hi[(size_t)p * VCHUNK + b] = -INFINITY;
+                    continue;
+                }
+                double e = o->eh[p] + BUF * fabs((double)x) * (1 + 64 * BUD) * o->escale;
+                outward((double)x - e, (double)x + e, &lo[(size_t)p * VCHUNK + b], &hi[(size_t)p * VCHUNK + b]);
+            }
+    }
+    /* 冷列：低秩近似加誤差界 */
+    for (int b = 0; b < nv; b++) {
+        int cc = qsel_lr_cold_index(m->lr, v0 + b);
+        if (cc < 0) continue;
+        for (int p = 0; p < P; p++) {
+            if (bias[b] == -INFINITY) lo[(size_t)p * VCHUNK + b] = hi[(size_t)p * VCHUNK + b] = -INFINITY;
+            else qsel_lr_cold_bound(m->lr, &o->ctx[p], cc, bias[b], &lo[(size_t)p * VCHUNK + b], &hi[(size_t)p * VCHUNK + b]);
+        }
+    }
+    for (int p = 0; p < P; p++) {
+        float *l = lo + (size_t)p * VCHUNK, *h = hi + (size_t)p * VCHUNK;
+        float tl = maxf_n(l, nv), th = maxf_n(h, nv);
+        o->mxl[(size_t)c * P + p] = tl, o->mxh[(size_t)c * P + p] = th;
+        o->sml[(size_t)c * P + p] = tl == -INFINITY ? 0 : sumexp_n(l, nv, tl, 0);
+        o->smh[(size_t)c * P + p] = th == -INFINITY ? 0 : sumexp_n(h, nv, th, 0);
+    }
+    for (int t = o->tstart[c]; t < o->tstart[c + 1]; t++) {
+        const int32_t *e = o->tgt + 3 * t;
+        o->tlo[e[2]] = lo[(size_t)e[1] * VCHUNK + (e[0] - v0)];
+        o->thi[e[2]] = hi[(size_t)e[1] * VCHUNK + (e[0] - v0)];
+    }
+}
+
+/* 由各塊的 max 與 sum 合併成每個節點的 lse（照基底的合併：double 的 top + logf(sum)） */
+static double merge_lse(const float *mx, const float *sm, int chunks, int P, int p) {
+    float top = -INFINITY;
+    for (int c = 0; c < chunks; c++)
+        if (mx[(size_t)c * P + p] > top) top = mx[(size_t)c * P + p];
+    float sum = 0;
+    for (int c = 0; c < chunks; c++)
+        if (mx[(size_t)c * P + p] != -INFINITY) sum += sm[(size_t)c * P + p] * expf(mx[(size_t)c * P + p] - top);
+    return (double)top + (double)logf(sum);
+}
+
+/* 回傳 QSEL_OK 並寫 lo/hi；判不出（沒有這份建置的常數、端點非有限）寫 (-inf, +inf)。 */
+static int bounds_stage(qsel_model *m, const qsel_inputs *in, const float *v, const float *xt, int P, int RN,
+                        const int32_t *ts, const int32_t *tstart, int chunks, float *lo, float *hi) {
+    int D = m->D, R = (int)in->R, N = (int)in->N;
+    for (int r = 0; r < R; r++) lo[r] = -INFINITY, hi[r] = INFINITY;
+    const qsel_cert_entry *ce = cert_lookup();
+    if (!ce) return QSEL_OK; /* 這份建置沒有量過 exp／log：不認證 */
+    qsel_lr_ctx *ctx = malloc((size_t)P * sizeof *ctx);
+    double *eh = malloc((size_t)P * sizeof *eh);
+    size_t stride = (size_t)2 * P * VCHUNK + (size_t)P * NT + (size_t)NT * D;
+    float *scratch = malloc(stride * (size_t)m->threads * 4);
+    float *buf = malloc((size_t)4 * chunks * P * 4 + (size_t)2 * RN * 4);
+    if (!ctx || !eh || !scratch || !buf) {
+        free(ctx), free(eh), free(scratch), free(buf);
+        return QSEL_ENOMEM;
+    }
+    int rc = QSEL_OK;
+    double Wmax = qsel_lr_wmax(m->lr), escale = 1;
+#ifdef QSEL_TEST_HOOKS /* 突變測試：把所有誤差界乘上 QSEL_EPS_SCALE（正式建置沒有這個開關） */
+    {
+        const char *es = getenv("QSEL_EPS_SCALE");
+        if (es) escale = atof(es);
+        qsel_lr_set_eps_scale(m->lr, escale);
+    }
+#endif
+    for (int p = 0; p < P; p++) {
+        if (qsel_lr_prepare(m->lr, v + (size_t)p * D, &ctx[p]) != QSEL_LR_OK) {
+            rc = QSEL_OK;
+            goto done; /* h 非有限：不認證 */
+        }
+        eh[p] = 2 * (D * BUF / (1 - D * BUF)) * ctx[p].hn * Wmax * (1 + BUF) * (1 + 64 * BUD) * escale;
+    }
+    float *mxl = buf, *sml = mxl + (size_t)chunks * P, *mxh = sml + (size_t)chunks * P, *smh = mxh + (size_t)chunks * P,
+          *tlo = smh + (size_t)chunks * P, *thi = tlo + RN;
+    bnd_t b = {m, xt, P, ctx, eh, mxl, sml, mxh, smh, ts, tstart, tlo, thi, escale, scratch, stride};
+    run(m, bnd_task, &b, chunks);
+    /* η_LSE：log-sum-exp 的誤差界。θ_S＝分母 S 的相對誤差（exp 近似、累加、合併、引數相減），再加 logf 的絕對誤差 */
+    double V = m->vocab, gam256 = 256 * BUF / (1 - 256 * BUF), gamc = chunks * BUF / (1 - chunks * BUF);
+    double xi = BUF * (2 / 2.718281828459045) * sqrt(V), drop = V * 1.2e-38;
+    double thS = (1 + ce->theta_exp) * (1 + gam256) * (1 + ce->theta_expf) * (1 + BUF) * (1 + gamc) - 1 + xi + drop;
+    if (!(thS > 0 && thS < 0.5)) goto done;
+    double eta = (-log1p(-thS) + ce->e_logf) * escale;
+    double *L = malloc(sizeof(double) * 2 * (size_t)P);
+    if (!L) {
+        rc = QSEL_ENOMEM;
+        goto done;
+    }
+    for (int p = 0; p < P; p++) {
+        L[p] = merge_lse(mxl, sml, chunks, P, p);
+        L[P + p] = merge_lse(mxh, smh, chunks, P, p);
+    }
+    double gd = (2.0 * N) * BUD / (1 - 2.0 * N * BUD);
+    for (int r = 0; r < R; r++) {
+        double sl = 0, sh = 0, mag = 0;
+        int ok = 1;
+        for (int j = 0; j < N; j++) {
+            int i = r * N + j, p = (int)in->target_node[i];
+            if (!(isfinite(tlo[i]) && isfinite(thi[i]) && isfinite(L[p]) && isfinite(L[P + p]))) {
+                ok = 0;
+                break;
+            }
+            double lj = ((double)tlo[i] - L[P + p]) - 2 * eta - 2 * BUD * (fabs(L[P + p]) + fabs(tlo[i]));
+            double hj = ((double)thi[i] - L[p]) + 2 * eta + 2 * BUD * (fabs(L[p]) + fabs(thi[i]));
+            sl += lj, sh += hj;
+            mag += fmax(fabs(lj), fabs(hj));
+        }
+        if (!ok) continue;
+        double zeta = (BUF + gd) * mag;
+        outward(sl - zeta - BUD * mag, sh + zeta + BUD * mag, &lo[r], &hi[r]);
+        if (!(isfinite(lo[r]) && isfinite(hi[r]))) lo[r] = -INFINITY, hi[r] = INFINITY;
+    }
+    free(L);
+done:
+    free(ctx), free(eh), free(scratch), free(buf);
+    return rc;
+}
+
+static int forward(qsel_model *m, const qsel_inputs *in, float *scores, float *probs, float *blo, float *bhi) {
     int rc = check(m, in);
     if (rc != QSEL_OK) return rc;
     int L = (int)in->L, P = (int)in->P, RN = (int)(in->R * in->N), D = m->D, hd = m->hd, NI = m->inter;
@@ -1790,6 +2002,14 @@ static int forward(qsel_model *m, const qsel_inputs *in, float *scores, float *p
 #ifndef QSEL_ACCELERATE
     pack_x(v, D, P, D, s.xt);
 #endif
+#ifndef QSEL_ACCELERATE
+    if (blo && m->lr_on) { /* 區間分數：冷列不讀回，用低秩近似與誤差界 */
+        int brc = bounds_stage(m, in, v, s.xt, P, RN, ts, tstart, chunks, blo, bhi);
+        free(ws);
+        pthread_mutex_unlock(&m->call);
+        return brc;
+    }
+#endif
     /* 低秩檔的精確路徑（qsel_score）：整段冷列一次讀進來（逐塊驗），用完即丟，不留在行程裡 */
     uint16_t *cold = NULL;
     if (m->lr && qsel_lr_ncold(m->lr) > 0) {
@@ -1827,6 +2047,7 @@ static int forward(qsel_model *m, const qsel_inputs *in, float *scores, float *p
             acc += ((double)tlogit[i] - lse_max[p]) - lse_log[p];
         }
         scores[r] = (float)acc;
+        if (blo) blo[r] = bhi[r] = scores[r]; /* 沒有啟用低秩：區間縮成精確分數 */
     }
     free(ws);
     pthread_mutex_unlock(&m->call);
@@ -1835,7 +2056,24 @@ static int forward(qsel_model *m, const qsel_inputs *in, float *scores, float *p
 
 int qsel_score(qsel_model *m, const qsel_inputs *in, float *scores) {
     if (m->kind != QSEL_SELECT) return QSEL_EINPUT;
-    return forward(m, in, scores, NULL);
+    return forward(m, in, scores, NULL, NULL, NULL);
+}
+
+int qsel_score_bounds(qsel_model *m, const qsel_inputs *in, float *lo, float *hi, uint8_t *exact) {
+    if (m->kind != QSEL_SELECT || !lo || !hi) return QSEL_EINPUT;
+    int rc = forward(m, in, lo, NULL, lo, hi);
+    if (rc == QSEL_OK && exact) memset(exact, m->lr_on ? 0 : 1, (size_t)in->R);
+    return rc;
+}
+
+int qsel_score_exact(qsel_model *m, const qsel_inputs *in, float *scores) { return qsel_score(m, in, scores); }
+
+int qsel_format(const qsel_model *m) {
+    int f = QSEL_FMT_F32;
+    if (m->layer[0].wq.h) f = QSEL_FMT_F16;
+    if (m->lr) f |= QSEL_FMT_LOWRANK;
+    if (m->lr_on) f |= QSEL_FMT_LOWRANK_ON;
+    return f;
 }
 
 int qsel_punct(qsel_model *m, const int64_t *ids, int64_t L, float *probs) {
@@ -1852,7 +2090,7 @@ int qsel_punct(qsel_model *m, const int64_t *ids, int64_t L, float *probs) {
     qsel_inputs in = {.L = L, .P = L, .R = 1, .N = 1, .ids = ids, .bases = v, .tones = v, .types = v,
                       .positions = v + n, .mask = mask, .proj_pos = v + n, .target_node = v, .target_ids = v};
     for (size_t i = 0; i < n; i++) v[n + i] = (int64_t)i;
-    int rc = forward(m, &in, NULL, probs);
+    int rc = forward(m, &in, NULL, probs, NULL, NULL);
     free(v), free(mask);
     return rc;
 }
@@ -1860,7 +2098,7 @@ int qsel_punct(qsel_model *m, const int64_t *ids, int64_t L, float *probs) {
 int qsel_kind(const qsel_model *m) { return m->kind; }
 int qsel_classes(const qsel_model *m) { return m->kind == QSEL_PUNCT ? m->n_cls : 0; }
 
-int qsel_score_packed(qsel_model *m, const void *buf, size_t len, float *scores, size_t cap, size_t *n) {
+static int score_packed_impl(qsel_model *m, const void *buf, size_t len, float *scores, float *hi, uint8_t *exact, size_t cap, size_t *n) {
     int64_t hdr[4];
     if (!buf || len < sizeof hdr) return QSEL_EINPUT;
     memcpy(hdr, buf, sizeof hdr);
@@ -1894,7 +2132,16 @@ int qsel_score_packed(qsel_model *m, const void *buf, size_t len, float *scores,
     in.target_node = v, v += R * N;
     in.target_ids = v;
     in.mask = b + words * 8;
-    int rc = qsel_score(m, &in, scores);
+    int rc = hi ? qsel_score_bounds(m, &in, scores, hi, exact) : qsel_score(m, &in, scores);
     free(w);
     return rc;
+}
+
+int qsel_score_packed(qsel_model *m, const void *buf, size_t len, float *scores, size_t cap, size_t *n) {
+    return score_packed_impl(m, buf, len, scores, NULL, NULL, cap, n);
+}
+
+int qsel_score_bounds_packed(qsel_model *m, const void *buf, size_t len, float *lo, float *hi, uint8_t *exact, size_t cap, size_t *n) {
+    if (!lo || !hi) return QSEL_EINPUT;
+    return score_packed_impl(m, buf, len, lo, hi, exact, cap, n);
 }

@@ -384,4 +384,6 @@ void qsel_lr_cold_bound(const qsel_lr *lr, const qsel_lr_ctx *ctx, int c, float 
     *lo = fl, *hi = fh;
 }
 
+double qsel_lr_wmax(const qsel_lr *lr) { return lr->Wmax; }
+
 void qsel_lr_set_eps_scale(qsel_lr *lr, double scale) { lr->escale = scale; }

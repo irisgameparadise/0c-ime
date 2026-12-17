@@ -54,6 +54,24 @@ class Qsel:
             raise RuntimeError(f'qsel_score: {self.lib.qsel_strerror(rc).decode()}')
         return out
 
+    def bounds(self, x):
+        """qsel_score_bounds：（lo, hi）。"""
+        arrs = {n: np.ascontiguousarray(x[n], dtype=np.uint8 if n == 'mask' else np.int64) for n in NAMES}
+        L = arrs['ids'].shape[-1]
+        R, N = arrs['target_ids'].shape
+        inp = Inputs(L, arrs['proj_pos'].shape[0], R, N, *[arrs[n].ctypes.data for n in NAMES])
+        self.lib.qsel_score_bounds.argtypes = [ctypes.c_void_p, ctypes.POINTER(Inputs)] + [ctypes.c_void_p] * 3
+        lo, hi, ex = np.zeros(R, np.float32), np.zeros(R, np.float32), np.zeros(R, np.uint8)
+        rc = self.lib.qsel_score_bounds(self.h, ctypes.byref(inp), lo.ctypes.data, hi.ctypes.data, ex.ctypes.data)
+        self.last_exact = ex
+        if rc:
+            raise RuntimeError(f'qsel_score_bounds: {self.lib.qsel_strerror(rc).decode()}')
+        return lo, hi
+
+    def format(self):
+        self.lib.qsel_format.argtypes = [ctypes.c_void_p]
+        return self.lib.qsel_format(self.h)
+
     def prefix_cache(self, rows):
         """qsel_set_prefix_cache，回傳錯誤碼。"""
         self.lib.qsel_set_prefix_cache.argtypes = [ctypes.c_void_p, ctypes.c_int]

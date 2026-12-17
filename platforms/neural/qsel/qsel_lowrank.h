@@ -58,6 +58,9 @@ int qsel_lr_prepare(const qsel_lr *lr, const float *h, qsel_lr_ctx *ctx);
  * h.w_v followed by + b) <= hi, for any accumulation order including FMA.  eps is rounded up. */
 void qsel_lr_cold_bound(const qsel_lr *lr, const qsel_lr_ctx *ctx, int c, float bias, float *lo, float *hi);
 
+/* The stored upper bound of |w_v| over the whole table. */
+double qsel_lr_wmax(const qsel_lr *lr);
+
 /* Test hook: scale all errors (only meaningful for mutation tests). */
 void qsel_lr_set_eps_scale(qsel_lr *lr, double scale);
 

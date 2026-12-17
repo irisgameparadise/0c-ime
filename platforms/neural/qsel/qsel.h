@@ -69,6 +69,21 @@ int qsel_score(qsel_model *m, const qsel_inputs *in, float *scores);
  * Writes R scores (at most cap); *n gets R. The buffer may have any alignment. */
 int qsel_score_packed(qsel_model *m, const void *buf, size_t len, float *scores, size_t cap, size_t *n);
 
+/* 區間分數：寫 R 個 lo[i] <= s_i <= hi[i]，s_i 是同一個 handle 的 qsel_score 回傳的分數（該檔的精確路徑）。
+ * 保證含浮點捨入。沒有低秩（或低秩未啟用：QSEL_FMT_LOWRANK_ON 沒設）時 lo == hi == qsel_score；
+ * 低秩啟用時冷列不從檔案讀回，區間較寬。這份建置沒有量過 exp／log 的常數（qsel_cert_consts.h）
+ * 時回 (-inf, +inf)：判不出，呼叫端改用 qsel_score。_packed 的包法同 qsel_score_packed。 */
+int qsel_score_bounds(qsel_model *m, const qsel_inputs *in, float *lo, float *hi, uint8_t *exact);
+int qsel_score_bounds_packed(qsel_model *m, const void *buf, size_t len, float *lo, float *hi, uint8_t *exact, size_t cap, size_t *n);
+/* exact（可為 NULL）：exact[i]=1 表示 lo[i]==hi[i]==該列精確分。判不出時呼叫端改用 qsel_score_exact，
+ * 它就是 qsel_score（低秩檔會把冷列從檔案補讀進來）。 */
+int qsel_score_exact(qsel_model *m, const qsel_inputs *in, float *scores);
+
+/* 權重的存放方式：QSEL_FMT_F32／F16／E4B11（隱藏層）的其一，另加 QSEL_FMT_LOWRANK（檔內有低秩表）、
+ * QSEL_FMT_LOWRANK_ON（目前實際啟用：SSD、未設 QSEL_WEIGHTS_FALLBACK=1）。 */
+enum { QSEL_FMT_F32 = 0, QSEL_FMT_F16 = 1, QSEL_FMT_E4B11 = 2, QSEL_FMT_LOWRANK = 0x10, QSEL_FMT_LOWRANK_ON = 0x20 };
+int qsel_format(const qsel_model *m);
+
 /* 補標點：ids [L] → probs [L][qsel_classes]（每一列 softmax 過的機率）。模型不是補標點時回 QSEL_EINPUT。 */
 int qsel_punct(qsel_model *m, const int64_t *ids, int64_t L, float *probs);
 

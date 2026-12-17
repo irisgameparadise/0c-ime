@@ -10,6 +10,10 @@
     void qsel_##v##_close(qsel_model *);                                                            \
     int qsel_##v##_score(qsel_model *, const qsel_inputs *, float *);                               \
     int qsel_##v##_score_packed(qsel_model *, const void *, size_t, float *, size_t, size_t *);     \
+    int qsel_##v##_score_bounds(qsel_model *, const qsel_inputs *, float *, float *, uint8_t *); \
+    int qsel_##v##_score_exact(qsel_model *, const qsel_inputs *, float *);               \
+    int qsel_##v##_score_bounds_packed(qsel_model *, const void *, size_t, float *, float *, uint8_t *, size_t, size_t *); \
+    int qsel_##v##_format(const qsel_model *);                                                      \
     int qsel_##v##_punct(qsel_model *, const int64_t *, int64_t, float *);                          \
     int qsel_##v##_kind(const qsel_model *);                                                        \
     int qsel_##v##_classes(const qsel_model *);                                                     \
@@ -67,6 +71,14 @@ int qsel_score(qsel_model *m, const qsel_inputs *in, float *scores) { return PIC
 int qsel_score_packed(qsel_model *m, const void *buf, size_t len, float *scores, size_t cap, size_t *n) {
     return PICK(score_packed, m, buf, len, scores, cap, n);
 }
+int qsel_score_bounds(qsel_model *m, const qsel_inputs *in, float *lo, float *hi, uint8_t *exact) {
+    return PICK(score_bounds, m, in, lo, hi, exact);
+}
+int qsel_score_bounds_packed(qsel_model *m, const void *buf, size_t len, float *lo, float *hi, uint8_t *exact, size_t cap, size_t *n) {
+    return PICK(score_bounds_packed, m, buf, len, lo, hi, exact, cap, n);
+}
+int qsel_score_exact(qsel_model *m, const qsel_inputs *in, float *scores) { return PICK(score_exact, m, in, scores); }
+int qsel_format(const qsel_model *m) { return PICK(format, m); }
 int qsel_punct(qsel_model *m, const int64_t *ids, int64_t L, float *probs) { return PICK(punct, m, ids, L, probs); }
 int qsel_kind(const qsel_model *m) { return PICK(kind, m); }
 int qsel_classes(const qsel_model *m) { return PICK(classes, m); }
