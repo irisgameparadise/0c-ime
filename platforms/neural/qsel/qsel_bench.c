@@ -1,6 +1,6 @@
 /* qsel_bench: time qsel on recorded inputs and check them against reference scores.
  *
- *   qsel_bench [-t threads] [-r rounds] [-d model.onnx.data] [-o scores.bin] [-p rows] model.qsel cases.bin
+ *   qsel_bench [-t threads] [-r rounds] [-d model.onnx.data] [-o scores.bin] [-p rows] [-c latency.csv] model.qsel cases.bin
  *
  * cases.bin is a sequence of records: uint64 n, n bytes of packed inputs (APP
  * mobile/neural Pack), uint64 R, R float32 reference scores (NaN = none); all
@@ -11,6 +11,7 @@
  * and Android the process memory from /proc/self/smaps_rollup after open, after
  * the first round and at the end (VmHWM is the peak resident size). -o writes the
  * first round's scores (float32, case after case) for comparing builds or threads.
+ * -c 每次呼叫一行 case,round,ms 寫進這個檔（逐題延遲，供交錯量測與分組統計）。
  * -p 開前綴快取（qsel_set_prefix_cache，最多這麼多列）；案例照檔案順序（錄下的順序）跑，
  * 並印出沿用的列數與快取最大的 bytes。
  */
@@ -95,17 +96,18 @@ static int cmpd(const void *a, const void *b) {
 
 int main(int argc, char **argv) {
     int threads = 1, rounds = 3, prefix = 0, opt;
-    const char *data = NULL, *dump = NULL;
-    while ((opt = getopt(argc, argv, "t:r:d:o:p:")) != -1) {
+    const char *data = NULL, *dump = NULL, *csv = NULL;
+    while ((opt = getopt(argc, argv, "t:r:d:o:p:c:")) != -1) {
         if (opt == 't') threads = atoi(optarg);
         else if (opt == 'r') rounds = atoi(optarg);
         else if (opt == 'd') data = optarg;
         else if (opt == 'o') dump = optarg;
         else if (opt == 'p') prefix = atoi(optarg);
+        else if (opt == 'c') csv = optarg;
         else return 2;
     }
     if (argc - optind != 2) {
-        fprintf(stderr, "usage: qsel_bench [-t threads] [-r rounds] [-d data] [-o scores] [-p rows] model.qsel cases.bin\n");
+        fprintf(stderr, "usage: qsel_bench [-t threads] [-r rounds] [-d data] [-o scores] [-p rows] [-c latency.csv] model.qsel cases.bin\n");
         return 2;
     }
     FILE *f = fopen(argv[optind + 1], "rb");
@@ -149,6 +151,8 @@ int main(int argc, char **argv) {
     size_t worst_case = 0, fails = 0;
     size_t maxws = 0, maxcache = 0;
     long long rows_all = 0, rows_reused = 0;
+    FILE *cf = csv ? fopen(csv, "w") : NULL;
+    if (cf) fputs("case,round,ms\n", cf);
     pthread_t smp;
     sampling = 1;
     pthread_create(&smp, NULL, sampler, NULL);
@@ -172,6 +176,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
             ms[k++] = b - a;
+            if (cf) fprintf(cf, "%zu,%d,%.4f\n", i, round, b - a);
             if (round == 0) {
                 int reused;
                 size_t bytes;
@@ -195,6 +200,7 @@ int main(int argc, char **argv) {
         if (round == 0) memory("after-round1");
     }
     if (df) fclose(df);
+    if (cf) fclose(cf);
     sampling = 0;
     pthread_join(smp, NULL);
     memory("end");

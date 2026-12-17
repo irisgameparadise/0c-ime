@@ -11,7 +11,7 @@
   bench    單執行緒量 p50／p95 與記憶體（qsel_bench）；需要 onnxruntime 先錄案例檔。--cases-file 可改用現成案例檔。
   size     五個檔的大小。
   engine   引擎層比對：把五個檔各包成套件（model.qsel＋manifest.json＋vocab.json，後兩個取自 model.onnx 旁），建 0c-neural 與
-           decode 驅動（Linux／macOS：make；Windows：build_windows.cmd、build_native_windows.cmd），用 --requests 給的請求檔
+           decode 驅動（用 -DQSEL_TEST_HOOKS 編：逐題 TSV 只在這個建置寫）（Linux／macOS：make；Windows：build_windows.cmd、build_native_windows.cmd），用 --requests 給的請求檔
            （rerank 請求，一行一個 JSON）逐題算融合決策，對 f32 數「首選、第二名、提示」變動的題數，輸出 N 題中 X 題。
            B、D 各跑精確路徑與開認證（Bcert、Dcert）兩種。不經解碼器，所以沒有 keepHabit。需要 --data（字典資料夾）。
 最後印一張彙總表。只用隨機合法請求與 repo 內的公開資料，不含真人輸入。
@@ -41,10 +41,12 @@ def run(cmd, **kw):
     return subprocess.run([str(c) for c in cmd], check=True, **kw)
 
 
-def out_of(cmd, **kw):
+def out_of(cmd, ok=(0,), **kw):
     print('>', ' '.join(str(c) for c in cmd), flush=True)
-    r = subprocess.run([str(c) for c in cmd], check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **kw)
+    r = subprocess.run([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **kw)
     print(r.stdout, end='')
+    if r.returncode not in ok:
+        raise subprocess.CalledProcessError(r.returncode, cmd, r.stdout)
     return r.stdout
 
 
@@ -115,16 +117,58 @@ def check(a, res):
         res.setdefault(name, {})['check'] = (lines[-1] if lines else '(無輸出)') + ('' if r.returncode == 0 else '  [FAIL]')
 
 
+def machine_info(a, cases):
+    """機器與資料檔所在碟（量速結果要連同這些一起看）。"""
+    import hashlib
+    print('== 機器 ==')
+    print('OS:', platform.platform(), '| CPU:', platform.processor() or platform.machine())
+    try:
+        if os.name == 'nt':
+            cpu = subprocess.run(['powershell', '-NoProfile', '-Command', '(Get-CimInstance Win32_Processor).Name'], capture_output=True, text=True).stdout.strip()
+            disk = subprocess.run(['powershell', '-NoProfile', '-Command',
+                                   "$p=(Get-Partition -DriveLetter '%s' -ErrorAction SilentlyContinue); "
+                                   "if($p){Get-PhysicalDisk -DeviceNumber $p.DiskNumber | Format-List FriendlyName,MediaType,BusType}" % os.path.splitdrive(a.work)[0][:1]],
+                                  capture_output=True, text=True).stdout.strip()
+        elif sys.platform == 'darwin':
+            cpu = subprocess.run(['sysctl', '-n', 'machdep.cpu.brand_string'], capture_output=True, text=True).stdout.strip()
+            disk = subprocess.run(['diskutil', 'info', a.work], capture_output=True, text=True).stdout.strip()
+        else:
+            cpu = next((l.split(':', 1)[1].strip() for l in open('/proc/cpuinfo') if l.startswith('model name')), '')
+            disk = subprocess.run(['lsblk', '-d', '-o', 'NAME,MODEL,ROTA'], capture_output=True, text=True).stdout.strip()
+        print('CPU model:', cpu)
+        print('disk of --work:', disk)
+    except Exception as e:  # 只是附註，取不到不擋量測
+        print('(機器資訊取得失敗:', e, ')')
+    print('cases file:', cases, 'sha256', hashlib.sha256(open(cases, 'rb').read()).hexdigest()[:16])
+    print('建議：關掉背景程式；多輪（--rounds）取中位數。這裡量的是精確路徑（qsel_score_packed），不含認證路徑與冷列分組，那要引擎層的計數檔（見 README）。')
+
+
+def percentile(v, q):
+    v = sorted(v)
+    return v[min(len(v) - 1, int(len(v) * q))]
+
+
 def bench(a, res):
     cases = a.cases_file
     if not cases:
         cases = os.path.join(a.work, 'cases.bin')
         run([sys.executable, '-I', os.path.join(HERE, 'qsel_parity.py'), '--no-qsel', '--onnx', a.model,
              '--random', a.cases, '--dump', cases])
+    machine_info(a, cases)
     exe = os.path.join(a.work, 'build', 'qsel_bench' + EXE)
+    csvdir = os.path.join(a.work, 'bench')
+    os.makedirs(csvdir, exist_ok=True)
+    lat = {name: [] for name, _, _ in FORMATS}
+    # 格式交錯：每一輪 f32、A、B、C、D 輪流各跑一遍，不是一種跑完再換下一種
+    for rnd in range(int(a.rounds)):
+        for name, _, _ in FORMATS:
+            f = os.path.join(csvdir, f'{name}-r{rnd}.csv')
+            out_of([exe, '-t', '1', '-r', '1', '-c', f, os.path.join(a.work, name + '.qsel'), cases], ok=(0, 1))  # 1＝與 onnxruntime 分數差超界（f16／E4 檔本來就會），延遲照記
+            lat[name] += [float(l.split(',')[2]) for l in open(f).read().splitlines()[1:]]
+    print(f'逐題延遲 CSV：{csvdir}（case,round,ms；檔名＝格式-輪）')
     for name, _, _ in FORMATS:
-        o = out_of([exe, '-t', '1', '-r', a.rounds, os.path.join(a.work, name + '.qsel'), cases])
-        res.setdefault(name, {})['bench'] = [l.strip() for l in o.splitlines() if 'p50' in l or 'p95' in l or 'open' in l][:3]
+        v = lat[name]
+        res.setdefault(name, {})['bench'] = [f'p50 {percentile(v, .5):.2f} ms  p95 {percentile(v, .95):.2f} ms  (n={len(v)})']
 
 
 def pkgs(a):
@@ -146,7 +190,9 @@ def build_engine(a):
     nat = os.path.join(a.work, 'native')
     if os.name == 'nt':
         run(['cmd', '/c', os.path.join(HERE, 'build_windows.cmd'), b])
-        run(['cmd', '/c', os.path.join(ROOT, 'scripts', 'build_native_windows.cmd'), nat, '', 'drivers'])
+        # certreq 寫逐題 TSV 的程式只在 -DQSEL_TEST_HOOKS 建置裡；預設建置不寫
+        run(['cmd', '/c', os.path.join(ROOT, 'scripts', 'build_native_windows.cmd'), nat, '', 'drivers'],
+            env=dict(os.environ, CL='/DQSEL_TEST_HOOKS'))
         return os.path.join(b, '0c-neural.exe'), os.path.join(nat, 'decode.exe')
     import hashlib
     h = hashlib.sha256()
@@ -157,7 +203,7 @@ def build_engine(a):
     cflags = os.environ.get('CFLAGS', '-O3').split() + ['-std=c11', '-Wall', '-Wextra']
     worker = os.path.join(b, '0c-neural')
     run([a.cc] + cflags + ['-DQSEL_SOURCE_SHA="%s"' % h.hexdigest(), '-o', worker, os.path.join(HERE, 'worker.c')] + objs + ['-lm', '-lpthread'])
-    run(['make', '-C', ROOT, 'NATIVE_OUT=' + nat, os.path.join(nat, 'decode')])
+    run(['make', '-C', ROOT, 'NATIVE_OUT=' + nat, 'CPPFLAGS=-DQSEL_TEST_HOOKS', os.path.join(nat, 'decode')])
     return worker, os.path.join(nat, 'decode')
 
 
