@@ -56,7 +56,10 @@ def main():
                 near_ties += 1
         if int(np.argmax(a)) != int(np.argmax(b)):
             flips += 1
-            print(f'case {i}: first choice differs')
+            sa2 = np.sort(a)[::-1]
+            print(f'case {i}: first choice differs; f32 top-2 gap {float(sa2[0] - sa2[1]):.3e}, '
+                  f'max |f16 - f32| in this case {float(d.max()):.3e}, '
+                  f'gap < 2*max diff: {bool(sa2[0] - sa2[1] < 2 * d.max())}')
         if i < args.ref_cases:
             want = ref.forward(model, x)
             worst_ref = max(worst_ref, float(np.max(np.abs(b - want) / np.maximum(1.0, np.abs(want)))))
