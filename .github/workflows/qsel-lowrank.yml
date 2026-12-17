@@ -50,12 +50,12 @@ jobs:
         run: |
           mkdir -p build
           if [ "$(uname -m)" = x86_64 ]; then
-            cc -O3 -std=c11 -DQSEL_VARIANT=base qsel_cert_consts.c -o build/cc_base -lm -lpthread
-            cc -O3 -std=c11 -mavx2 -mfma -mf16c -DQSEL_VARIANT=avx2 qsel_cert_consts.c -o build/cc_avx2 -lm -lpthread
+            cc -O3 -std=c11 -DQSEL_VARIANT=base qsel_cert_consts.c qsel_lowrank.c qsel_disk.c -o build/cc_base -lm -lpthread
+            cc -O3 -std=c11 -mavx2 -mfma -mf16c -DQSEL_VARIANT=avx2 qsel_cert_consts.c qsel_lowrank.c qsel_disk.c -o build/cc_avx2 -lm -lpthread
             build/cc_base | tee build/cert_consts_base.txt
             build/cc_avx2 | tee build/cert_consts_avx2.txt
           else
-            cc -O3 -std=c11 -DQSEL_VARIANT=neon qsel_cert_consts.c -o build/cc_neon -lm -lpthread
+            cc -O3 -std=c11 -DQSEL_VARIANT=neon qsel_cert_consts.c qsel_lowrank.c qsel_disk.c -o build/cc_neon -lm -lpthread
             build/cc_neon | tee build/cert_consts_neon.txt
           fi
       - uses: actions/upload-artifact@v4
