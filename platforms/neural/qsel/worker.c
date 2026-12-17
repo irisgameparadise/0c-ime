@@ -37,6 +37,24 @@
 #endif
 /* 建置時原始碼（worker.c、qsel.c 與它們的標頭）的 SHA-256，Makefile 與 build_windows.cmd 算好傳入。
  * 打包時 scripts/hf_models.py 核對出貨的 worker 是這份原始碼建的；`0c-neural --source` 印出來。 */
+#ifdef QSEL_TEST_HOOKS
+/* Diagnostic build only: QSEL_COUNT_FILE=<path> makes the worker rewrite that file after every request with the number
+ * of requests per action and how many of them read the cold rows of a low-rank file. */
+extern uint64_t qsel_lr_test_reads, qsel_lr_test_bytes;
+static uint64_t cnt_op1, cnt_op3, cnt_cold_req1, cnt_cold_req3, cold_reads1, cold_reads3, cold_bytes1, cold_bytes3;
+static void write_counts(void) {
+    const char *p = getenv("QSEL_COUNT_FILE");
+    FILE *f = p && *p ? fopen(p, "w") : NULL;
+    if (!f) return;
+    fprintf(f,
+            "requests_action1 %llu\nrequests_action1_reading_cold %llu\ncold_reads_action1 %llu\ncold_bytes_action1 %llu\n"
+            "requests_action3 %llu\nrequests_action3_reading_cold %llu\ncold_reads_action3 %llu\ncold_bytes_action3 %llu\n",
+            (unsigned long long)cnt_op1, (unsigned long long)cnt_cold_req1, (unsigned long long)cold_reads1, (unsigned long long)cold_bytes1,
+            (unsigned long long)cnt_op3, (unsigned long long)cnt_cold_req3, (unsigned long long)cold_reads3, (unsigned long long)cold_bytes3);
+    fclose(f);
+}
+#endif
+
 static const char source_tag[] = "0CNEURAL-SOURCE:" QSEL_SOURCE_SHA;
 
 #define PROTOCOL 1
@@ -143,6 +161,9 @@ static int run(int argc, char **argv) {
         uint8_t op = buf[4], reply[5 + 8];
         memcpy(reply, &seq, 4);
         const uint8_t *body = buf + 5;
+#ifdef QSEL_TEST_HOOKS
+        uint64_t reads_before = qsel_lr_test_reads, bytes_before = qsel_lr_test_bytes;
+#endif
         size_t blen = len - 5, onum = 0, head = 5;
         if (op == 1 || op == 3) {
             int64_t sh[4];
@@ -206,6 +227,18 @@ static int run(int argc, char **argv) {
             rc = QSEL_EINPUT;
         }
         reply[4] = (uint8_t)rc;
+#ifdef QSEL_TEST_HOOKS
+        if (op == 1) {
+            cnt_op1++;
+            cnt_cold_req1 += qsel_lr_test_reads != reads_before;
+            cold_reads1 += qsel_lr_test_reads - reads_before, cold_bytes1 += qsel_lr_test_bytes - bytes_before;
+        } else if (op == 3) {
+            cnt_op3++;
+            cnt_cold_req3 += qsel_lr_test_reads != reads_before;
+            cold_reads3 += qsel_lr_test_reads - reads_before, cold_bytes3 += qsel_lr_test_bytes - bytes_before;
+        }
+        write_counts();
+#endif
         if (!write_frame(reply, head, out, onum)) break;
         if (rc && rc != QSEL_EINPUT) return 1;
     }

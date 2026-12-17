@@ -276,6 +276,10 @@ int qsel_lr_cold_index(const qsel_lr *lr, int v) {
     return m >> 31 ? (int)(m & 0x7fffffffu) : -1;
 }
 
+#ifdef QSEL_TEST_HOOKS /* diagnostic counters (worker reports them); not compiled into release builds */
+uint64_t qsel_lr_test_reads, qsel_lr_test_bytes;
+#endif
+
 /* Read cold rows c0..c0+n-1 (n >= 1) rounded out to whole chunks, verify every chunk, copy the wanted rows. */
 int qsel_lr_read_cold(const qsel_lr *lr, int c0, int n, uint16_t *out) {
     if (c0 < 0 || n < 1 || c0 > lr->nCold || n > lr->nCold - c0) return QSEL_LR_EFORMAT;
@@ -286,6 +290,10 @@ int qsel_lr_read_cold(const qsel_lr *lr, int c0, int n, uint16_t *out) {
     size_t bytes = (size_t)(last - first) * rowb;
     uint8_t *buf = malloc(bytes);
     if (!buf) return QSEL_LR_ENOMEM;
+#ifdef QSEL_TEST_HOOKS
+    qsel_lr_test_reads++;
+    qsel_lr_test_bytes += bytes;
+#endif
     int rc = QSEL_LR_EIO;
     if (read_at(lr, lr->cold_off + (uint64_t)first * rowb, buf, bytes) != 0) goto done;
     for (int ch = ch0; ch <= ch1; ch++) {
