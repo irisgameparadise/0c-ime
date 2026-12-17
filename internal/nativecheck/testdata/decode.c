@@ -353,13 +353,21 @@ static size_t rank_score(void *host, const void *packed, size_t bytes, float *sc
 }
 
 typedef struct { zc_worker *worker; int *calls; } score_probe;
+static int bounds_calls;
 static size_t score_pack(void *host, const void *packed, size_t bytes, float *scores, size_t rows) {
     score_probe *p=host;
-    zc_worker_begin(p->worker,100);
+    zc_worker_begin(p->worker,getenv("ZUIN_TEST_DEADLINE_MS") ? (unsigned)atoi(getenv("ZUIN_TEST_DEADLINE_MS")) : 100);
     size_t got=zc_worker_score(p->worker,packed,bytes,scores,rows);
     assert(got==rows);
     ++*p->calls;
     return got;
+}
+
+static size_t bounds_pack(void *host, const void *packed, size_t bytes, float *lo, float *hi, size_t rows) {
+    score_probe *p=host;
+    zc_worker_begin(p->worker,getenv("ZUIN_TEST_DEADLINE_MS") ? (unsigned)atoi(getenv("ZUIN_TEST_DEADLINE_MS")) : 100);
+    ++bounds_calls;
+    return zc_worker_score_bounds(p->worker,packed,bytes,lo,hi,rows);
 }
 
 static bool comma(void *host, const int64_t *ids, size_t n, float *probs) {
@@ -704,6 +712,8 @@ int run_driver(int argc, char **argv) {
             rank=*zc_package_select(package);
             rank.model.score=score_pack;
             rank.model.host=&probe;
+            if (zc_package_lowrank(package) && !getenv("ZUIN_TEST_NO_BOUNDS")) rank.model.bounds=bounds_pack;
+            else rank.model.bounds=NULL;
             puts("0");
         } else if (!strcmp(line,"rescore")) {
             printf("%d\n",zc_rescore(session));
@@ -713,6 +723,8 @@ int run_driver(int argc, char **argv) {
             puts("");
         } else if (!strcmp(line,"scored_variant")) {
             printf("%d\n",ranker.scored_variant);
+        } else if (!strcmp(line,"bounds_calls")) {
+            printf("%d\n",bounds_calls);
         } else if (!strcmp(line,"calls")) {
             printf("%d\n",calls);
         } else if (!strcmp(line,"nine_rank")) {
