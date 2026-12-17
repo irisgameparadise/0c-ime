@@ -204,8 +204,11 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         model = os.path.join(tmp, 'tiny.qsel')
         qsel_test.build(model, fmt=a.fmt)
-        ok = protocol(a, model, start_t + a.seconds * 0.7, rng)
-        ok = ok and model_files(a, model, tmp, start_t + a.seconds, rng)
+        lowrank = os.path.join(tmp, 'tinylr.qsel')
+        qsel_test.build(lowrank, fmt='lowrank', emb=qsel_test.lowrank_table())  # LRTAB 與冷尾段也要經得起改壞
+        ok = protocol(a, model, start_t + a.seconds * 0.6, rng)
+        ok = ok and model_files(a, model, tmp, start_t + a.seconds * 0.8, rng)
+        ok = ok and model_files(a, lowrank, tmp, start_t + a.seconds, rng)
     sys.exit(0 if ok else 1)
 
 

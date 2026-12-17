@@ -444,7 +444,7 @@ static int parse(qsel_model *m) {
     NEED(S_HEAD_DENSE, DT_F32, D, D, m->head_dense);
     NEED(S_HEAD_NORM, DT_F32, 1, D, m->head_norm);
     int lowrank = e[S_LRTAB].present;
-    if (lowrank != !!(flags & FLAG_LOWRANK)) return QSEL_EFORMAT;
+    if (lowrank != !!(flags & FLAG_LOWRANK) || e[S_COLD].present != !!(flags & FLAG_COLD_TAIL)) return QSEL_EFORMAT;
     if (lowrank) {
         /* 輸入嵌入與輸出層都從低秩表取：槽 4、10 不能同時存在；COLD 有沒有取決於有沒有冷列（qsel_lr_open 核對） */
         if (!select || e[S_DEC_EMB].present || e[S_OUT_Q].present || e[S_OUT_Q + 1].present || (e[S_COLD].present && !cold_len) ||

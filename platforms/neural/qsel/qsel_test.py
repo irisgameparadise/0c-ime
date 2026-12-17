@@ -13,6 +13,7 @@ Needs numpy.
 """
 import argparse
 import ctypes
+import hashlib
 import os
 import struct
 import sys
@@ -31,7 +32,85 @@ CFG = dict(hidden=128, layers=2, heads=2, head_dim=64, inter=96, vocab=301, n_ba
            block=16, reading_type=1, eps=float(np.float32(1e-5)), attn_scale=0.125)
 
 
-def build(path, seed=1, fmt='q4'):
+LRTAB_SLOT, COLD_SLOT, DT_LRTAB, DT_COLD = 528, 529, 7, 8
+LR_K, LR_HOT_RHO, LR_CHUNK = 8, 0.5, 8
+U64 = 2.0 ** -53
+
+
+def f16_up(x):
+    h = np.float16(x)
+    return np.nextafter(h, np.float16(np.inf)) if float(h) < x else h
+
+
+def lowrank_parts(table):
+    """f16 輸出表 → (LRTAB 位元組, COLD 位元組)。同 internal/neural/qsel/lowrank.go 的拆法與誤差界（numpy 版，
+    特徵分解用 eigh）：μ̂、Q̂（f32）、ĉ（f16）、ρ、τ（向上取整的 f16）、M／F／Cmax／Wmax、完整表的 SHA-256 與 CRC32。"""
+    V, D = table.shape
+    K = LR_K
+    w = table.astype(np.float64)
+    mu = (w.mean(axis=0)).astype(np.float32).astype(np.float64)
+    x = w - mu
+    vals, vecs = np.linalg.eigh(x.T @ x)
+    q = vecs[:, ::-1][:, :K].T.astype(np.float32).astype(np.float64)  # [K][D]
+    up = 1 + 2.0 ** -40
+    gam = lambda n: n * U64 / (1 - n * U64)
+    F = np.sqrt((q * q).sum()) * up
+    M = np.sqrt((mu * mu).sum()) * up
+    cold, hot, coef, rho, tau, cmax = [], [], [], [], [], 0.0
+    rowmap = np.zeros(V, np.uint32)
+    for v in range(V):
+        c = np.float16(q @ x[v])
+        cd = c.astype(np.float64)
+        r = w[v] - mu - q.T @ cd
+        ab = np.abs(w[v]) + np.abs(mu) + np.abs(q.T) @ np.abs(cd)
+        er = gam(K + 2) * np.sqrt((ab * ab).sum())
+        rh = (np.sqrt((r * r).sum()) + er) * up
+        t = q @ r
+        tv = (np.sqrt((t * t).sum()) + gam(D + 2) * np.sqrt(((np.abs(q) @ np.abs(r)) ** 2).sum()) + F * er) * up
+        if not np.isfinite(rh) or rh > 65504 or tv > 65504 or float(f16_up(rh)) >= LR_HOT_RHO:
+            rowmap[v] = len(hot)
+            hot.append(table[v])
+        else:
+            rowmap[v] = 0x80000000 | len(cold)
+            cold.append(table[v])
+            coef.append(c), rho.append(f16_up(rh)), tau.append(f16_up(tv))
+            cmax = max(cmax, float(np.sqrt((cd * cd).sum())) * up)
+    wmax = float(np.sqrt((w * w).sum(axis=1)).max()) * up
+    f32up = lambda a: float(np.nextafter(np.float32(a), np.float32(np.inf))) if float(np.float32(a)) < a else float(np.float32(a))
+    nc, nh = len(cold), len(hot)
+    cold_raw = b''.join(r.astype('<f2').tobytes() for r in cold)
+    full = table.astype('<f2').tobytes()
+    chunks = [hashlib.sha256(cold_raw[i * 2 * D * LR_CHUNK:(i + 1) * 2 * D * LR_CHUNK]).digest()
+              for i in range((nc + LR_CHUNK - 1) // LR_CHUNK)]
+    secs = [mu.astype('<f4').tobytes(), q.astype('<f4').tobytes(), b''.join(c.astype('<f2').tobytes() for c in coef),
+            b''.join(r.astype('<f2').tobytes() for r in rho), b''.join(r.astype('<f2').tobytes() for r in tau),
+            rowmap.astype('<u4').tobytes(), b''.join(chunks), b''.join(r.astype('<f2').tobytes() for r in hot)]
+    pos, offs = 256, []
+    for sec in secs:
+        offs.append(pos)
+        pos += (len(sec) + 63) // 64 * 64
+    b = bytearray(pos)
+    b[0:4] = b'QLR1'
+    struct.pack_into('<7I', b, 8, 1, V, D, K, nh, nc, LR_CHUNK)
+    struct.pack_into('<4f', b, 40, f32up(M), f32up(F), f32up(cmax), f32up(wmax))
+    b[56:88] = hashlib.sha256(full).digest()
+    struct.pack_into('<I', b, 88, zlib.crc32(full) & 0xffffffff)
+    for i, sec in enumerate(secs):
+        struct.pack_into('<QQ', b, 96 + 16 * i, offs[i], len(sec))
+        b[offs[i]:offs[i] + len(sec)] = sec
+    return bytes(b), cold_raw
+
+
+def lowrank_table(seed=5):
+    """低秩結構加小雜訊的輸出表，約三分之一的列雜訊大（會是熱列），其餘是冷列。"""
+    rng = np.random.default_rng(seed)
+    V, D = CFG['vocab'], CFG['hidden']
+    t = rng.standard_normal((V, 6)) @ rng.standard_normal((6, D)) * 0.3 + rng.standard_normal(D) * 0.2
+    noise = np.where(np.arange(V)[:, None] % 3 == 0, 1.0, 0.01)
+    return t + noise * rng.standard_normal((V, D))
+
+
+def build(path, seed=1, fmt='q4', emb=None):
     """隨機小模型。fmt：q4（v1，4-bit 權重）；f16（v3，線性層與輸入嵌入／輸出層為 binary16，輸出層與輸入嵌入共用同一段）；
     f32（v2，f32，權重值與 f16 版逐值相同：同一個種子下是 f16 版的 f32 孿生，分數必須逐位元相同）。"""
     rng = np.random.default_rng(seed)
@@ -47,7 +126,7 @@ def build(path, seed=1, fmt='q4'):
     def q4(slot, n, k, scale):
         if fmt != 'q4':
             w = np.float16(rng.standard_normal((n, k)) * scale)  # 兩種 v2 版取同樣的 binary16 值
-            if fmt == 'f16':
+            if fmt in ('f16', 'lowrank'):
                 blobs.append((slot, conv.DT_F16, n, k, w.tobytes()))
             else:
                 f32(slot, w.astype(np.float32))
@@ -63,8 +142,11 @@ def build(path, seed=1, fmt='q4'):
     if fmt == 'q4':
         f32(conv.S_DEC_EMB, rng.standard_normal((V, D)))
     else:
-        emb = np.float16(rng.standard_normal((V, D)))
-        if fmt == 'f16':
+        emb = np.float16(rng.standard_normal((V, D)) if emb is None else emb)
+        if fmt == 'lowrank':
+            lr_blob, cold_raw = lowrank_parts(emb)
+            blobs.append((LRTAB_SLOT, DT_LRTAB, 1, len(lr_blob), lr_blob))
+        elif fmt == 'f16':
             blobs.append((conv.S_DEC_EMB, conv.DT_F16, V, D, emb.tobytes()))
         else:
             f32(conv.S_DEC_EMB, emb.astype(np.float32))
@@ -75,8 +157,8 @@ def build(path, seed=1, fmt='q4'):
     bias = rng.standard_normal((1, V))
     bias[0, np.setdiff1d(np.arange(V), out_ids)] = -np.inf
     f32(conv.S_OUT_BIAS, bias)
-    tied = fmt != 'q4'  # v2：輸出層與輸入嵌入共用同一段（slot 10 指向 slot 4 的位置）
-    if not tied:
+    tied = fmt not in ('q4', 'lowrank')  # v2：輸出層與輸入嵌入共用同一段（slot 10 指向 slot 4 的位置）
+    if fmt == 'q4':
         q4(conv.S_OUT_Q, V, D, 0.1)
     for l in range(CFG['layers']):
         b = conv.S_LAYER0 + l * conv.S_LAYER_STRIDE
@@ -95,10 +177,24 @@ def build(path, seed=1, fmt='q4'):
         data += raw
     table.sort()
     import hashlib
-    h = conv.header(cfg, table, conv.DATA_ALIGN, len(data), hashlib.sha256(data).digest(), b'\0' * 32,
-                    version=1 if fmt == 'q4' else 3 if fmt == 'f16' else 2)
+    hot_len = len(data)
+    tail = b''
+    if fmt == 'lowrank' and cold_raw:
+        pad = -hot_len % 4096
+        cold_off = hot_len + pad
+        table.append((COLD_SLOT, DT_COLD, len(cold_raw) // (2 * D), D, cold_off, len(cold_raw)))
+        table.sort()
+        tail = b'\0' * pad + cold_raw
+    h = conv.header(cfg, table, conv.DATA_ALIGN, hot_len, hashlib.sha256(data).digest(), b'\0' * 32,
+                    version=1 if fmt == 'q4' else 3 if fmt in ('f16', 'lowrank') else 2)
+    if fmt == 'lowrank':  # offset 420：bit0 冷尾段、bit1 低秩；重算檔頭 CRC
+        h = bytearray(h)
+        struct.pack_into('<I', h, 420, (1 if cold_raw else 0) | 2)
+        struct.pack_into('<I', h, 16, 0)
+        struct.pack_into('<I', h, 16, zlib.crc32(bytes(h[:struct.unpack_from('<I', h, 12)[0]])) & 0xffffffff)
+        h = bytes(h)
     with open(path, 'wb') as f:
-        f.write(h + b'\0' * (conv.DATA_ALIGN - len(h)) + data)
+        f.write(h + b'\0' * (conv.DATA_ALIGN - len(h)) + data + tail)
 
 
 def typing(rng, steps):
@@ -237,7 +333,9 @@ def weight_format_tests(lib, tmp, check):
             ('f16 table with a reader-v1 header', lambda h: struct.pack_into('<I', h, 8, 1)),
             ('f16 table with a v2 header', lambda h: struct.pack_into('<I', h, 8, 2)),
             ('a version newer than this reader', lambda h: struct.pack_into('<I', h, 8, 4)),
-            ('an unknown header flag', lambda h: struct.pack_into('<I', h, 420, 2)),
+            ('an unknown header flag', lambda h: struct.pack_into('<I', h, 420, 4)),
+            ('a cold-tail flag without a cold section', lambda h: struct.pack_into('<I', h, 420, 1)),
+            ('a low-rank flag without a low-rank table', lambda h: struct.pack_into('<I', h, 420, 2)),
             ('f16 linear layer with a scale table', lambda h: struct.pack_into('<I', h, layer_q + 4, conv.DT_Q4B16)),
             ('f16 embedding of the wrong shape', lambda h: struct.pack_into('<I', h, entry(conv.S_DEC_EMB) + 8, CFG['vocab'] - 1))):
         p = refile('bad16.qsel', edit)
@@ -256,6 +354,117 @@ def weight_format_tests(lib, tmp, check):
             check(False, f'f16 file cut by {cut} bytes accepted')
         except RuntimeError:
             pass
+
+
+
+def setenv(key, value):
+    """環境變數也要讓函式庫看到（Windows 上 MinGW 建的 DLL 用 msvcrt，跟 Python 的 ucrt 是兩份環境）。"""
+    if value is None:
+        os.environ.pop(key, None)
+    else:
+        os.environ[key] = value
+    if os.name == 'nt':
+        ctypes.cdll.msvcrt._putenv(f'{key}={value or ""}'.encode())
+
+
+def lowrank_tests(lib, tmp, check):
+    """低秩輸出表（LRTAB／COLD）：精確路徑與 f16 孿生逐位元相同、區間包住精確分、碟型與退回開關、壞檔拒絕。"""
+    emb = lowrank_table()
+    p16, plr = os.path.join(tmp, 'lr16.qsel'), os.path.join(tmp, 'lr.qsel')
+    build(p16, fmt='f16', emb=emb)
+    build(plr, fmt='lowrank', emb=emb)
+    raw = open(plr, 'rb').read()
+    setenv('QSEL_DISK', 'ssd')
+    setenv('QSEL_WEIGHTS_FALLBACK', None)
+    base = Qsel(lib, p16, None, 1)
+    low1, low3 = Qsel(lib, plr, None, 1), Qsel(lib, plr, None, 3)
+    check(low1.format() == 0x31, f'lowrank format 0x{low1.format():x}, want F16|LOWRANK|LOWRANK_ON')
+    rng = np.random.default_rng(1217)
+    undecided = 0
+    for i in range(30):
+        x, _ = random_inputs(rng, vocab=CFG['vocab'], n_bases=CFG['n_bases'], max_syllables=10)
+        s = base.score(x)
+        check(np.array_equal(s, low1.score(x)), f'lowrank case {i}: exact path differs from the f16 file')
+        check(np.array_equal(s, low3.score(x)), f'lowrank case {i}: thread counts differ')
+        lo, hi = low1.bounds(x)
+        if not (np.isfinite(lo).all() and np.isfinite(hi).all()):
+            undecided += 1  # 這個建置沒有 exp／log 的常數：不認證（區間是 -inf..+inf），仍然是對的區間
+        check(bool(np.all((lo <= s) & (s <= hi))), f'lowrank case {i}: score outside [lo, hi]')
+        check(not low1.last_exact.any(), f'lowrank case {i}: exact flag set while the low-rank path is on')
+    print(f'lowrank: 30 cases bit-identical to the f16 file, intervals hold ({undecided} undecidable on this build)')
+    for q in (low1, low3):
+        q.close()
+    # 碟型與退回：HDD、UNKNOWN、QSEL_WEIGHTS_FALLBACK=1 都不啟用，區間縮成精確分數
+    for env, val in (('QSEL_DISK', 'hdd'), ('QSEL_DISK', 'unknown'), ('QSEL_WEIGHTS_FALLBACK', '1')):
+        setenv('QSEL_DISK', 'ssd')
+        setenv(env, val)
+        q = Qsel(lib, plr, None, 1)
+        check(q.format() == 0x11, f'{env}={val}: format 0x{q.format():x}, want LOWRANK without LOWRANK_ON')
+        x, _ = random_inputs(rng, vocab=CFG['vocab'], n_bases=CFG['n_bases'], max_syllables=8)
+        s = q.score(x)
+        lo, hi = q.bounds(x)
+        check(np.array_equal(lo, s) and np.array_equal(hi, s) and q.last_exact.all(), f'{env}={val}: bounds are not the exact score')
+        q.close()
+    setenv('QSEL_DISK', 'ssd')
+    setenv('QSEL_WEIGHTS_FALLBACK', None)
+    base.close()
+    # 壞檔
+    hdr_len = int.from_bytes(raw[12:16], 'little')
+
+    def entry(slot):
+        for i in range(struct.unpack_from('<I', raw, 416)[0]):
+            if struct.unpack_from('<I', raw, 424 + 32 * i)[0] == slot:
+                return 424 + 32 * i
+
+    def variant(name, edit, data_edit=None):
+        h = bytearray(raw)
+        edit(h)
+        struct.pack_into('<I', h, 16, 0)
+        struct.pack_into('<I', h, 16, zlib.crc32(bytes(h[:hdr_len])) & 0xffffffff)
+        if data_edit:
+            data_edit(h)
+        pth = os.path.join(tmp, 'badlr.qsel')
+        open(pth, 'wb').write(h)
+        return pth
+
+    def opens(pth):
+        try:
+            Qsel(lib, pth, None, 1).close()
+            return True
+        except RuntimeError:
+            return False
+    lr_entry, cold_entry = entry(LRTAB_SLOT), entry(COLD_SLOT)
+    check(opens(variant('same', lambda h: None)), 'recomputed-CRC lowrank file does not open')
+    cold_off = 65536 + struct.unpack_from('<Q', raw, cold_entry + 16)[0]
+    lr_off = 65536 + struct.unpack_from('<Q', raw, lr_entry + 16)[0]
+    rowmap_at = struct.unpack_from('<Q', raw, lr_off + 96 + 16 * 5)[0]
+    for name, edit, dedit in (
+            ('a low-rank file without the low-rank flag', lambda h: struct.pack_into('<I', h, 420, 1), None),
+            ('a cold section without the cold-tail flag', lambda h: struct.pack_into('<I', h, 420, 2), None),
+            ('a low-rank table of a v2 file', lambda h: struct.pack_into('<I', h, 8, 2), None),
+            ('a cold section inside the hashed data', lambda h: struct.pack_into('<Q', h, cold_entry + 16, 64), None),
+            ('a cold section of the wrong length', lambda h: struct.pack_into('<Q', h, cold_entry + 24, 2 * 128 * 8), None),
+            ('a low-rank table of the wrong dtype', lambda h: struct.pack_into('<I', h, lr_entry + 4, conv.DT_F32), None),
+            ('a row map that is not a bijection', lambda h: None,
+             lambda h: h.__setitem__(slice(lr_off + rowmap_at, lr_off + rowmap_at + 4), bytes(h[lr_off + rowmap_at + 4:lr_off + rowmap_at + 8]))),
+            ('a bad magic', lambda h: None, lambda h: h.__setitem__(lr_off, ord('X')))):
+        check(not opens(variant(name, edit, dedit)), f'{name} accepted')
+    # 冷段損毀：讀回時分塊雜湊不符，分數回錯誤（不是壞分數）；其他塊與熱列不受影響
+    h = bytearray(raw)
+    h[cold_off + 5] ^= 0x10
+    bad = os.path.join(tmp, 'coldflip.qsel')
+    open(bad, 'wb').write(h)
+    q = Qsel(lib, bad, None, 1)
+    x, _ = random_inputs(rng, vocab=CFG['vocab'], n_bases=CFG['n_bases'], max_syllables=8)
+    try:
+        q.score(x)
+        check(False, 'a damaged cold chunk was scored')
+    except RuntimeError:
+        pass
+    q.close()
+    # 冷尾段被截短：開檔時就拒（或讀回失敗），不 crash
+    open(os.path.join(tmp, 'cuttail.qsel'), 'wb').write(raw[:-4096])
+    check(not opens(os.path.join(tmp, 'cuttail.qsel')), 'a cut cold tail accepted')
 
 
 def main():
@@ -317,6 +526,7 @@ def main():
         prefix_tests(args.lib, path, check)
 
         weight_format_tests(args.lib, tmp, check)
+        lowrank_tests(args.lib, tmp, check)
 
         # refused inputs
         x, _ = random_inputs(rng, vocab=CFG['vocab'], n_bases=CFG['n_bases'], max_syllables=6)
