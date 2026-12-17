@@ -60,7 +60,7 @@ bool zc_cert_decide(const zc_seq_candidate *rows, size_t count, const double *lo
         if (j!=w && POSSIBLE(j)) { any=true; if (f_hi[j]>top) top=f_hi[j]; }
     if (!any) return true;
     if (dn2(f_lo[w]-top)>=hint_gap) return true;
-    // 找出確定的 second。
+    // 找出確定的 second。嚴格不等號與 >= 等價：端點已往外推兩步，端點相等時真值必嚴格大於。
     for (size_t m=0; m<count; ++m) {
         if (m==w || state[m]!=ZC_CERT_ALIVE) continue;
         bool best=true;
