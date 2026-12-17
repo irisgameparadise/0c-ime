@@ -32,16 +32,28 @@ def main():
     ap.add_argument('--ref-cases', type=int, default=20, help='其中幾題另外對 float64 參考算（慢）')
     ap.add_argument('--max-rel-ref', type=float, default=2e-5)
     ap.add_argument('--max-flips', type=int, default=0)
+    ap.add_argument('--tie', type=float, default=1e-2, help='第一、二名分差在此以內算近平手')
     args = ap.parse_args()
     base, test = Qsel(args.lib, args.base, None, args.threads), Qsel(args.lib, args.test, None, args.threads)
     model = ref.load(args.test) if args.ref_cases else None
     rng = np.random.default_rng(args.seed)
     flips, worst_abs, worst_rel, worst_ref = 0, 0.0, 0.0, 0.0
+    topk_changes, near_ties, min_gap = 0, 0, float('inf')
     for i in range(args.cases):
         x, _ = random_inputs(rng)
         a, b = base.score(x), test.score(x)
         d = np.abs(b.astype(np.float64) - a)
         worst_abs, worst_rel = max(worst_abs, float(d.max())), max(worst_rel, float((d / np.maximum(1.0, np.abs(a))).max()))
+        k = min(3, len(a))
+        if len(a) > 1:
+            # 前 k 名（含次序）有變動；以及第一名與第二名的分差在 --tie 以內的題數（這種題最容易翻）
+            if list(np.argsort(-a, kind='stable')[:k]) != list(np.argsort(-b, kind='stable')[:k]):
+                topk_changes += 1
+            sa = np.sort(a)[::-1]
+            gap = float(sa[0] - sa[1])
+            min_gap = min(min_gap, gap)
+            if gap <= args.tie:
+                near_ties += 1
         if int(np.argmax(a)) != int(np.argmax(b)):
             flips += 1
             print(f'case {i}: first choice differs')
@@ -51,6 +63,10 @@ def main():
     print(f'{args.cases} cases (seed {args.seed}, {args.threads} thread(s)): '
           f'max |diff| {worst_abs:.3e}, max relative {worst_rel:.3e}, first-choice flips {flips}, '
           f'max relative difference from the float64 reference of the test file {worst_ref:.3e} ({args.ref_cases} cases)')
+    # 0 翻的 95% 單側上界（Clopper-Pearson，0 事件：1-0.05^(1/n)）
+    ub = 1 - 0.05 ** (1.0 / args.cases) if flips == 0 else float('nan')
+    print(f'top-{min(3, 3)} order changes {topk_changes}, near-tie cases (gap <= {args.tie:g}) {near_ties}, '
+          f'smallest top-2 gap {min_gap:.3e}, flip-rate 95% upper bound {ub:.4%}')
     ok = flips <= args.max_flips and worst_ref <= args.max_rel_ref
     print('ok' if ok else 'FAIL')
     sys.exit(0 if ok else 1)
